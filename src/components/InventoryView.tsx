@@ -1,0 +1,1323 @@
+import { useMemo, useState } from 'react';
+import { Download, Plus, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  Allergen,
+  GhsHazard,
+  InventoryLot,
+  ManufacturingDatabase,
+  MaterialCategory,
+  QaStatus,
+  RawMaterial,
+  StorageRequirement,
+  WorkstationUser
+} from '../types';
+import {
+  daysUntil,
+  displayToKg,
+  downloadCsv,
+  formatCurrency,
+  formatKg,
+  formatWeight,
+  formatWeightNumber,
+  getMaterialStockSummary,
+  kgToDisplay
+} from '../utils/calculations';
+import { hasPermission } from '../utils/permissions';
+import { GhsDiamondIcon } from './LabelPrintModal';
+import { StatusLabel } from './StatusLabel';
+
+interface InventoryViewProps {
+  db: ManufacturingDatabase;
+  activeUser: WorkstationUser;
+  onRefresh: () => Promise<void>;
+}
+
+const ALLERGENS: Allergen[] = [
+  'Wheat',
+  'Milk',
+  'Eggs',
+  'Soy',
+  'Tree Nuts',
+  'Peanuts',
+  'Sesame',
+  'Fish',
+  'Shellfish'
+];
+
+const CATEGORIES: MaterialCategory[] = [
+  'Dry Goods',
+  'Dairy & Fats',
+  'Sweeteners',
+  'Proteins',
+  'Hydrocolloids & Acids',
+  'Flavors & Extracts'
+];
+
+const STORAGE_REQS: StorageRequirement[] = [
+  'Dry (<55% RH)',
+  'Ambient (15-22°C)',
+  'Refrigerated (2-4°C)',
+  'Frozen (-18°C)'
+];
+
+export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps) {
+  const weightUnit = db.systemSettings?.weightUnit ?? 'kg';
+  const canCreateSku = hasPermission(activeUser, 'action:skuCreate');
+  const canReceiveLot = hasPermission(activeUser, 'action:receiveLot');
+  const canLotQa = hasPermission(activeUser, 'action:lotQa');
+  const canEditMaterialSpecs =
+    canCreateSku || hasPermission(activeUser, 'action:recipeEdit') || canLotQa;
+
+  const [subTab, setSubTab] = useState<'lots' | 'materials' | 'ledger'>('lots');
+  const [statusFilter, setStatusFilter] = useState<'All' | QaStatus>('All');
+  const [search, setSearch] = useState('');
+
+  const [showReceiveModal, setShowReceiveModal] = useState(false);
+  const [recMaterialId, setRecMaterialId] = useState(db.materials[0]?.id ?? '');
+  const [recLotCode, setRecLotCode] = useState('');
+  const [recSupplier, setRecSupplier] = useState('');
+  const [recCoa, setRecCoa] = useState('');
+  const [recReceivedDate, setRecReceivedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [recExpiryDate, setRecExpiryDate] = useState('2027-12-01');
+  const [recQtyKg, setRecQtyKg] = useState('100');
+  const [recCost, setRecCost] = useState('5.00');
+  const [recQaStatus, setRecQaStatus] = useState<QaStatus>('Quarantine');
+  const [recZone, setRecZone] = useState('Receiving Bay R-01');
+  const [recOperator, setRecOperator] = useState('D. Morales');
+  const [recNotes, setRecNotes] = useState('');
+  const [recError, setRecError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const [qaLot, setQaLot] = useState<InventoryLot | null>(null);
+  const [qaNewStatus, setQaNewStatus] = useState<QaStatus>('Released');
+  const [qaVerifier, setQaVerifier] = useState('M. Alvarez');
+  const [qaNotes, setQaNotes] = useState('');
+  const [adjustDelta, setAdjustDelta] = useState('0');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [qaError, setQaError] = useState<string | null>(null);
+
+  const [showSkuModal, setShowSkuModal] = useState(false);
+  const [skuCode, setSkuCode] = useState('RM-1200');
+  const [skuName, setSkuName] = useState('');
+  const [skuCategory, setSkuCategory] = useState<MaterialCategory>('Dry Goods');
+  const [skuCost, setSkuCost] = useState('4.50');
+  const [skuReorder, setSkuReorder] = useState('50');
+  const [skuTolerance, setSkuTolerance] = useState('0.50');
+  const [skuStorage, setSkuStorage] = useState<StorageRequirement>('Dry (<55% RH)');
+  const [skuAllergens, setSkuAllergens] = useState<Allergen[]>([]);
+  const [skuActivePct, setSkuActivePct] = useState('100');
+  const [skuGhs, setSkuGhs] = useState<GhsHazard>('None');
+  const [skuError, setSkuError] = useState<string | null>(null);
+
+  const [editingMat, setEditingMat] = useState<RawMaterial | null>(null);
+  const [editMatName, setEditMatName] = useState('');
+  const [editMatTol, setEditMatTol] = useState('0.50');
+  const [editMatCost, setEditMatCost] = useState('0');
+  const [editMatReorder, setEditMatReorder] = useState('0');
+  const [editMatActivePct, setEditMatActivePct] = useState('100');
+  const [editMatStorage, setEditMatStorage] = useState<StorageRequirement>('Dry (<55% RH)');
+  const [editSyncDrafts, setEditSyncDrafts] = useState(false);
+  const [editMatError, setEditMatError] = useState<string | null>(null);
+
+  const filteredLots = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return db.lots
+      .filter((l) => (statusFilter === 'All' ? true : l.qaStatus === statusFilter))
+      .filter((l) => {
+        if (!q) return true;
+        const mat = db.materials.find((m) => m.id === l.materialId);
+        return (
+          l.lotCode.toLowerCase().includes(q) ||
+          l.coaNumber.toLowerCase().includes(q) ||
+          l.supplierName.toLowerCase().includes(q) ||
+          (mat?.name.toLowerCase().includes(q) ?? false) ||
+          (mat?.sku.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+  }, [db.lots, db.materials, statusFilter, search]);
+
+  const filteredMaterials = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return db.materials;
+    return db.materials.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.sku.toLowerCase().includes(q) ||
+        m.category.toLowerCase().includes(q)
+    );
+  }, [db.materials, search]);
+
+  const openReceiveModal = (materialId?: string) => {
+    const targetMat = db.materials.find((m) => m.id === materialId) ?? db.materials[0];
+    if (targetMat) {
+      setRecMaterialId(targetMat.id);
+      setRecCost(String(targetMat.defaultUnitCostPerKg));
+      const stamp = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+      setRecLotCode(`LOT-${targetMat.sku.replace('RM-', '')}-${stamp}`);
+    }
+    setRecSupplier('');
+    setRecCoa('');
+    setRecQtyKg(String(kgToDisplay(100, weightUnit)));
+    setRecQaStatus('Quarantine');
+    setRecOperator(activeUser.name);
+    setRecNotes('');
+    setRecError(null);
+    setShowReceiveModal(true);
+  };
+
+  const handleReceiveLot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecError(null);
+    setSaving(true);
+    try {
+      await api.receiveLot({
+        materialId: recMaterialId,
+        lotCode: recLotCode,
+        supplierName: recSupplier,
+        coaNumber: recCoa,
+        receivedDate: recReceivedDate,
+        expiryDate: recExpiryDate,
+        qtyInitialKg: displayToKg(Number(recQtyKg), weightUnit),
+        unitCostPerKg: Number(recCost),
+        qaStatus: recQaStatus,
+        storageZone: recZone,
+        operator: recOperator,
+        qaNotes: recNotes
+      });
+      await onRefresh();
+      setShowReceiveModal(false);
+    } catch (err) {
+      setRecError(err instanceof Error ? err.message : 'Failed to receive lot.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openQaModal = (lot: InventoryLot) => {
+    setQaLot(lot);
+    setQaNewStatus(lot.qaStatus);
+    setQaVerifier(activeUser.name);
+    setQaNotes(lot.qaNotes || '');
+    setAdjustDelta('0');
+    setAdjustReason('');
+    setQaError(null);
+  };
+
+  const handleSaveQa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qaLot) return;
+    setQaError(null);
+    setSaving(true);
+    try {
+      await api.updateLotQa(qaLot.id, {
+        qaStatus: qaNewStatus,
+        qaVerifiedBy: qaVerifier,
+        qaNotes,
+        adjustDeltaKg: displayToKg(Number(adjustDelta) || 0, weightUnit),
+        adjustmentReason: adjustReason
+      });
+      await onRefresh();
+      setQaLot(null);
+    } catch (err) {
+      setQaError(err instanceof Error ? err.message : 'Failed to update QA disposition.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditMaterialModal = (mat: RawMaterial) => {
+    setEditingMat(mat);
+    setEditMatName(mat.name);
+    setEditMatTol(String(mat.defaultTolerancePct ?? 0.5));
+    setEditMatCost(String(mat.defaultUnitCostPerKg));
+    setEditMatReorder(String(kgToDisplay(mat.reorderPointKg, weightUnit)));
+    setEditMatActivePct(String(mat.activeContentPct ?? 100));
+    setEditMatStorage(mat.storageRequirement);
+    setEditSyncDrafts(false);
+    setEditMatError(null);
+  };
+
+  const handleSaveEditMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMat) return;
+    setEditMatError(null);
+    const tolNum = Number(editMatTol);
+    if (!Number.isFinite(tolNum) || tolNum < 0.01 || tolNum > 25) {
+      setEditMatError('Default tolerance must be between ±0.01% and ±25.00%.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.updateMaterial(editingMat.id, {
+        name: editMatName.trim() || editingMat.name,
+        defaultTolerancePct: tolNum,
+        defaultUnitCostPerKg: Number(editMatCost),
+        reorderPointKg: displayToKg(Number(editMatReorder) || 0, weightUnit),
+        activeContentPct: Number(editMatActivePct) || 100,
+        storageRequirement: editMatStorage,
+        syncDraftRecipes: editSyncDrafts
+      });
+      await onRefresh();
+      setEditingMat(null);
+    } catch (err) {
+      setEditMatError(err instanceof Error ? err.message : 'Failed to update raw material tolerance.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateSku = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSkuError(null);
+    setSaving(true);
+    try {
+      await api.createMaterial({
+        sku: skuCode,
+        name: skuName,
+        category: skuCategory,
+        defaultUnitCostPerKg: Number(skuCost),
+        reorderPointKg: displayToKg(Number(skuReorder), weightUnit),
+        allergens: skuAllergens,
+        storageRequirement: skuStorage,
+        defaultTolerancePct: Number(skuTolerance) || 0.5,
+        activeContentPct: Number(skuActivePct) || 100,
+        ghsHazards: [skuGhs],
+        nutritionPer100g: {
+          calories: 0,
+          proteinG: 0,
+          fatG: 0,
+          carbsG: 0,
+          sugarG: 0,
+          sodiumMg: 0
+        }
+      });
+      await onRefresh();
+      setShowSkuModal(false);
+      setSkuName('');
+      setSkuTolerance('0.50');
+      setSkuAllergens([]);
+    } catch (err) {
+      setSkuError(err instanceof Error ? err.message : 'Failed to create raw material SKU.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const exportInventoryCsv = () => {
+    const dec = weightUnit === 'g' ? 1 : 3;
+    downloadCsv(
+      `batchledger-lots-${new Date().toISOString().slice(0, 10)}.csv`,
+      [
+        'Lot Code',
+        'SKU',
+        'Material Name',
+        'Supplier',
+        'COA Reference',
+        'QA Status',
+        `Available (${weightUnit})`,
+        `Reserved (${weightUnit})`,
+        `Unreserved (${weightUnit})`,
+        'Expiry Date',
+        'Storage Zone'
+      ],
+      filteredLots.map((l) => {
+        const mat = db.materials.find((m) => m.id === l.materialId);
+        return [
+          l.lotCode,
+          mat?.sku ?? '',
+          mat?.name ?? '',
+          l.supplierName,
+          l.coaNumber,
+          l.qaStatus,
+          kgToDisplay(l.qtyAvailableKg, weightUnit).toFixed(dec),
+          kgToDisplay(l.qtyReservedKg, weightUnit).toFixed(dec),
+          kgToDisplay(Math.max(0, l.qtyAvailableKg - l.qtyReservedKg), weightUnit).toFixed(dec),
+          l.expiryDate,
+          l.storageZone
+        ];
+      })
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Touch Toolbar */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border border-slate-300 bg-white p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+            {(
+              [
+                ['lots', 'Active Lots (FEFO)'],
+                ['materials', 'Raw Material SKUs'],
+                ['ledger', 'Mass-Balance Ledger']
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSubTab(key)}
+                className={`touch-key px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                  subTab === key ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {subTab === 'lots' && (
+            <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+              {(['All', 'Released', 'Quarantine', 'Hold'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                    statusFilter === st ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {subTab !== 'ledger' && (
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search lot, COA, SKU, supplier..."
+              className="touch-key w-56 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+            />
+          )}
+          <button
+            type="button"
+            onClick={exportInventoryCsv}
+            className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export CSV</span>
+          </button>
+          {canCreateSku && (
+            <button
+              type="button"
+              onClick={() => {
+                setSkuReorder(String(kgToDisplay(50, weightUnit)));
+                setSkuError(null);
+                setShowSkuModal(true);
+              }}
+              className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New SKU</span>
+            </button>
+          )}
+          {canReceiveLot && (
+            <button
+              type="button"
+              onClick={() => openReceiveModal()}
+              className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Receive Lot</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Lots Table */}
+      {subTab === 'lots' && (
+        <section className="border border-slate-300 bg-white overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
+                <th className="py-3 px-4">Lot Code &amp; COA</th>
+                <th className="py-3 px-4">Raw Material</th>
+                <th className="py-3 px-4">Supplier / Zone</th>
+                <th className="py-3 px-4">Expiry (FEFO)</th>
+                <th className="py-3 px-4 text-right">On Hand</th>
+                <th className="py-3 px-4 text-right">Reserved</th>
+                <th className="py-3 px-4 text-right">Free Stock</th>
+                <th className="py-3 px-4">QA Status</th>
+                <th className="py-3 px-4 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-sm">
+              {filteredLots.map((lot) => {
+                const mat = db.materials.find((m) => m.id === lot.materialId);
+                const freeKg = Math.max(0, lot.qtyAvailableKg - lot.qtyReservedKg);
+                const dLeft = daysUntil(lot.expiryDate);
+                return (
+                  <tr key={lot.id} className="hover:bg-blue-50/40">
+                    <td className="py-3 px-4">
+                      <div className="font-mono text-xs font-semibold text-slate-900">
+                        {lot.lotCode}
+                      </div>
+                      <div className="font-mono text-xs text-slate-500 mt-0.5">
+                        {lot.coaNumber}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-slate-900">{mat?.name ?? lot.materialId}</div>
+                      <div className="text-xs text-slate-600 mt-0.5">
+                        <span className="font-mono">{mat?.sku}</span>
+                        {mat && mat.allergens.length > 0 && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-amber-700 font-medium">
+                              {mat.allergens.join(', ')}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-xs text-slate-700">
+                      <div className="text-slate-900 font-medium">{lot.supplierName}</div>
+                      <div className="text-slate-500 mt-0.5">{lot.storageZone}</div>
+                    </td>
+                    <td className="py-3 px-4 text-xs font-mono tabular-nums">
+                      <div className="text-slate-900">{lot.expiryDate}</div>
+                      <div className={dLeft <= 30 ? 'text-red-700 font-semibold' : dLeft <= 90 ? 'text-amber-700 font-semibold' : 'text-slate-500'}>
+                        {dLeft}d remaining
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
+                      {formatKg(lot.qtyAvailableKg, 2, weightUnit)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-500">
+                      {formatKg(lot.qtyReservedKg, 2, weightUnit)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0047B3]">
+                      {formatKg(freeKg, 2, weightUnit)}
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusLabel status={lot.qaStatus} />
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      {canLotQa ? (
+                        <button
+                          type="button"
+                          onClick={() => openQaModal(lot)}
+                          className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          <span>QA / Adjust</span>
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-500">QA / Admin only</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {filteredLots.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600">
+                    No inventory lots match your current filter.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* Raw Material SKUs */}
+      {subTab === 'materials' && (
+        <section className="border border-slate-300 bg-white overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
+                <th className="py-3 px-4">SKU &amp; Ingredient</th>
+                <th className="py-3 px-4">Category &amp; Storage</th>
+                <th className="py-3 px-4">Allergens &amp; GHS</th>
+                <th className="py-3 px-4 text-right">Default Tol</th>
+                <th className="py-3 px-4 text-right">Avg Cost</th>
+                <th className="py-3 px-4 text-right">Reorder Point</th>
+                <th className="py-3 px-4 text-right">Unreserved Released</th>
+                <th className="py-3 px-4 text-right">Quarantine</th>
+                <th className="py-3 px-4 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-sm">
+              {filteredMaterials.map((mat) => {
+                const stock = getMaterialStockSummary(mat.id, db.lots);
+                const belowReorder = stock.unreservedReleasedKg < mat.reorderPointKg;
+                const matTol = mat.defaultTolerancePct ?? 0.5;
+                return (
+                  <tr key={mat.id} className="hover:bg-blue-50/40">
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-slate-900">{mat.name}</div>
+                      <div className="font-mono text-xs text-slate-500 mt-0.5">
+                        {mat.sku} · {stock.lotCount} active lots
+                        {mat.activeContentPct !== undefined && mat.activeContentPct < 100 && (
+                          <span className="text-[#0047B3] font-semibold"> · {mat.activeContentPct}% active</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-xs text-slate-700">
+                      <div>{mat.category}</div>
+                      <div className="text-slate-500 mt-0.5">{mat.storageRequirement}</div>
+                    </td>
+                    <td className="py-3 px-4 text-xs space-y-1">
+                      <div>
+                        {mat.allergens.length > 0 ? (
+                          <span className="font-medium text-amber-700">{mat.allergens.join(', ')}</span>
+                        ) : (
+                          <span className="text-slate-500">None</span>
+                        )}
+                      </div>
+                      {(mat.ghsHazards ?? []).filter((g) => g !== 'None').length > 0 && (
+                        <div className="flex flex-wrap gap-2 bg-slate-50 border border-slate-200 px-2 py-1 rounded inline-flex">
+                          {(mat.ghsHazards ?? [])
+                            .filter((g) => g !== 'None')
+                            .map((hz) => (
+                              <GhsDiamondIcon key={hz} hazard={hz} />
+                            ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0047B3] whitespace-nowrap">
+                      ±{matTol.toFixed(2)}%
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                      {formatCurrency(stock.avgCostPerKg ?? mat.defaultUnitCostPerKg)}/kg
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600">
+                      {formatKg(mat.reorderPointKg, 0, weightUnit)}
+                    </td>
+                    <td
+                      className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
+                        belowReorder ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatKg(stock.unreservedReleasedKg, 2, weightUnit)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                      {formatKg(stock.quarantineKg, 2, weightUnit)}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center justify-end gap-2">
+                        {canEditMaterialSpecs && (
+                          <button
+                            type="button"
+                            onClick={() => openEditMaterialModal(mat)}
+                            className="touch-key inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded whitespace-nowrap"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            <span>Set Tol</span>
+                          </button>
+                        )}
+                        {canReceiveLot ? (
+                          <button
+                            type="button"
+                            onClick={() => openReceiveModal(mat.id)}
+                            className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
+                          >
+                            + Receive Lot
+                          </button>
+                        ) : !canEditMaterialSpecs ? (
+                          <span className="text-xs text-slate-500">Read-only</span>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* Mass-Balance Ledger */}
+      {subTab === 'ledger' && (
+        <section className="border border-slate-300 bg-white overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
+                <th className="py-3 px-4">Timestamp</th>
+                <th className="py-3 px-4">Movement Type</th>
+                <th className="py-3 px-4">Lot Code</th>
+                <th className="py-3 px-4">Material</th>
+                <th className="py-3 px-4 text-right">Delta ({weightUnit})</th>
+                <th className="py-3 px-4 text-right">Balance After</th>
+                <th className="py-3 px-4">Reference &amp; Notes</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-xs">
+              {db.movements.map((m) => (
+                <tr key={m.id} className="hover:bg-blue-50/40">
+                  <td className="py-3 px-4 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                    {m.timestamp.slice(0, 19).replace('T', ' ')}
+                  </td>
+                  <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
+                    {m.type}
+                  </td>
+                  <td className="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                    {m.lotCode}
+                  </td>
+                  <td className="py-3 px-4 text-slate-700">{m.materialName}</td>
+                  <td
+                    className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
+                      m.deltaKg >= 0 ? 'text-emerald-700' : 'text-slate-900'
+                    }`}
+                  >
+                    {m.deltaKg >= 0 ? `+${formatWeightNumber(m.deltaKg, weightUnit, 3)}` : formatWeightNumber(m.deltaKg, weightUnit, 3)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                    {formatWeight(m.balanceAfterKg, weightUnit, 3)}
+                  </td>
+                  <td className="py-3 px-4 text-slate-600">
+                    <span className="font-mono font-semibold text-slate-800">{m.referenceId}</span> · {m.operator} —{' '}
+                    {m.notes}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* Receive Lot Modal */}
+      {showReceiveModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-xl w-full max-h-[90vh] flex flex-col">
+            <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
+              <h2 className="text-base font-display font-semibold text-white">Receive Raw Material Lot</h2>
+              <button
+                type="button"
+                onClick={() => setShowReceiveModal(false)}
+                className="touch-key px-3 py-1.5 text-xs font-semibold text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleReceiveLot} className="p-6 overflow-y-auto space-y-4">
+              {recError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {recError}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Raw Material SKU</label>
+                <select
+                  value={recMaterialId}
+                  onChange={(e) => setRecMaterialId(e.target.value)}
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                >
+                  {db.materials.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.sku} — {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Internal Lot Code</label>
+                  <input
+                    required
+                    value={recLotCode}
+                    onChange={(e) => setRecLotCode(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Supplier COA Number</label>
+                  <input
+                    required
+                    value={recCoa}
+                    onChange={(e) => setRecCoa(e.target.value)}
+                    placeholder="COA-SUP-1029"
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Supplier Name</label>
+                  <input
+                    required
+                    value={recSupplier}
+                    onChange={(e) => setRecSupplier(e.target.value)}
+                    placeholder="e.g., Prairie Heritage Grains"
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Received Date</label>
+                  <input
+                    required
+                    type="date"
+                    value={recReceivedDate}
+                    onChange={(e) => setRecReceivedDate(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Expiry Date</label>
+                  <input
+                    required
+                    type="date"
+                    value={recExpiryDate}
+                    onChange={(e) => setRecExpiryDate(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Quantity ({weightUnit})</label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '1' : '0.001'}
+                    min={weightUnit === 'g' ? '1' : '0.001'}
+                    value={recQtyKg}
+                    onChange={(e) => setRecQtyKg(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Unit Cost ($/kg)</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={recCost}
+                    onChange={(e) => setRecCost(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Initial QA Status</label>
+                  <select
+                    value={recQaStatus}
+                    onChange={(e) => setRecQaStatus(e.target.value as QaStatus)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    <option value="Quarantine">Quarantine (Awaiting Lab)</option>
+                    {canLotQa && <option value="Released">Released (COA Verified)</option>}
+                    <option value="Hold">Hold</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Storage Zone</label>
+                  <input
+                    required
+                    value={recZone}
+                    onChange={(e) => setRecZone(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Receiving Operator &amp; Inspection Notes
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    required
+                    value={recOperator}
+                    onChange={(e) => setRecOperator(e.target.value)}
+                    placeholder="Operator"
+                    className="touch-key px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                  <input
+                    value={recNotes}
+                    onChange={(e) => setRecNotes(e.target.value)}
+                    placeholder="Seal intact, weight check OK..."
+                    className="touch-key col-span-2 px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowReceiveModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:border-slate-500"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
+                >
+                  {saving ? 'Logging...' : 'Log Lot Receipt'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* QA Disposition Modal */}
+      {qaLot && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-lg w-full">
+            <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
+              <div>
+                <h2 className="text-base font-display font-semibold text-white">QA Disposition &amp; Stock Adjustment</h2>
+                <p className="text-xs font-mono text-blue-100 mt-0.5">
+                  {qaLot.lotCode} · Available: {formatWeight(qaLot.qtyAvailableKg, weightUnit, 3)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQaLot(null)}
+                className="touch-key px-3 py-1.5 text-xs font-semibold text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleSaveQa} className="p-6 space-y-4">
+              {qaError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {qaError}
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">QA Status</label>
+                  <select
+                    value={qaNewStatus}
+                    onChange={(e) => setQaNewStatus(e.target.value as QaStatus)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    <option value="Released">Released</option>
+                    <option value="Quarantine">Quarantine</option>
+                    <option value="Hold">Hold</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">QA Officer</label>
+                  <input
+                    required
+                    value={qaVerifier}
+                    onChange={(e) => setQaVerifier(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">QA Verification Notes</label>
+                <input
+                  value={qaNotes}
+                  onChange={(e) => setQaNotes(e.target.value)}
+                  placeholder="COA specs verified, micro clearance passed..."
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                />
+              </div>
+              <div className="pt-3 border-t border-slate-200 grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Stock Adjustment Delta ({weightUnit})
+                  </label>
+                  <input
+                    type="number"
+                    step={weightUnit === 'g' ? '1' : '0.001'}
+                    value={adjustDelta}
+                    onChange={(e) => setAdjustDelta(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                  <span className="text-[11px] text-slate-500">Use negative for scrap/loss</span>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Adjustment Reason
+                  </label>
+                  <input
+                    value={adjustReason}
+                    onChange={(e) => setAdjustReason(e.target.value)}
+                    placeholder="Cycle count / Lab sample"
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setQaLot(null)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:border-slate-500"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
+                >
+                  {saving ? 'Updating...' : 'Save Disposition'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create New SKU Modal */}
+      {showSkuModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-lg w-full">
+            <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
+              <h2 className="text-base font-display font-semibold text-white">Register Raw Material SKU</h2>
+              <button
+                type="button"
+                onClick={() => setShowSkuModal(false)}
+                className="touch-key px-3 py-1.5 text-xs font-semibold text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleCreateSku} className="p-6 space-y-4">
+              {skuError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {skuError}
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">SKU Code</label>
+                  <input
+                    required
+                    value={skuCode}
+                    onChange={(e) => setSkuCode(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Material Name</label>
+                  <input
+                    required
+                    value={skuName}
+                    onChange={(e) => setSkuName(e.target.value)}
+                    placeholder="e.g., Organic Pea Protein 80%"
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <select
+                    value={skuCategory}
+                    onChange={(e) => setSkuCategory(e.target.value as MaterialCategory)}
+                    className="touch-key w-full px-2 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    {CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Cost ($/kg)</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={skuCost}
+                    onChange={(e) => setSkuCost(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Reorder ({weightUnit})</label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '100' : '1'}
+                    min="0"
+                    value={skuReorder}
+                    onChange={(e) => setSkuReorder(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Storage Requirement
+                </label>
+                <select
+                  value={skuStorage}
+                  onChange={(e) => setSkuStorage(e.target.value as StorageRequirement)}
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                >
+                  {STORAGE_REQS.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Declared Allergens (Top-9)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {ALLERGENS.map((al) => {
+                    const checked = skuAllergens.includes(al);
+                    return (
+                      <button
+                        key={al}
+                        type="button"
+                        onClick={() =>
+                          setSkuAllergens((prev) =>
+                            checked ? prev.filter((x) => x !== al) : [...prev, al]
+                          )
+                        }
+                        className={`touch-key px-3 py-1.5 text-xs rounded border transition-colors ${
+                          checked
+                            ? 'bg-amber-100 border-amber-500 text-amber-900 font-semibold'
+                            : 'bg-white border-slate-300 text-slate-700 hover:border-slate-500'
+                        }`}
+                      >
+                        {al}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Default Tolerance (±%)
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="25"
+                    value={skuTolerance}
+                    onChange={(e) => setSkuTolerance(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Active Content / Potency (%)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    max="100"
+                    value={skuActivePct}
+                    onChange={(e) => setSkuActivePct(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    GHS Hazard Classification
+                  </label>
+                  <select
+                    value={skuGhs}
+                    onChange={(e) => setSkuGhs(e.target.value as GhsHazard)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    <option value="None">None (Standard Food Grade)</option>
+                    <option value="Irritant">Irritant (Dust / Acid)</option>
+                    <option value="Flammable">Flammable (Solvent / Extract)</option>
+                    <option value="Corrosive">Corrosive</option>
+                    <option value="Health Hazard">Health Hazard</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowSkuModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:border-slate-500"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
+                >
+                  {saving ? 'Creating...' : 'Create Material SKU'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Raw Material Tolerance & Specs Modal */}
+      {editingMat && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-lg w-full">
+            <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
+              <div>
+                <h2 className="text-base font-display font-semibold text-white">
+                  Set Raw Material Tolerance &amp; Specs
+                </h2>
+                <p className="text-xs font-mono text-blue-100 mt-0.5">
+                  {editingMat.sku} · {editingMat.category}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingMat(null)}
+                className="touch-key px-3 py-1.5 text-xs font-semibold text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditMaterial} className="p-6 space-y-4">
+              {editMatError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {editMatError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Raw Material Name
+                </label>
+                <input
+                  required
+                  value={editMatName}
+                  onChange={(e) => setEditMatName(e.target.value)}
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="p-4 border border-slate-200 bg-slate-50 rounded space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-900">
+                    Individual Weighing Tolerance (±%)
+                  </label>
+                  <span className="font-mono text-xs font-semibold text-[#0047B3]">
+                    ±{(Number(editMatTol) || 0).toFixed(2)}%
+                  </span>
+                </div>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max="25"
+                  value={editMatTol}
+                  onChange={(e) => setEditMatTol(e.target.value)}
+                  className="touch-key w-full px-3 py-2 text-base font-mono tabular-nums font-semibold border border-slate-300 rounded bg-white text-slate-900"
+                />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 mr-1">Quick presets:</span>
+                  {[0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setEditMatTol(String(preset))}
+                      className={`px-2.5 py-1 text-xs font-mono font-semibold rounded border transition-colors ${
+                        Math.abs(Number(editMatTol) - preset) < 0.001
+                          ? 'bg-[#0047B3] border-[#003380] text-white'
+                          : 'bg-white border-slate-300 text-slate-700 hover:border-[#0047B3]'
+                      }`}
+                    >
+                      ±{preset}%
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 pt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editSyncDrafts}
+                    onChange={(e) => setEditSyncDrafts(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-400 text-[#0047B3]"
+                  />
+                  <span>Also apply this tolerance to Draft recipes using {editingMat.sku}</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Default Cost ($/kg)
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={editMatCost}
+                    onChange={(e) => setEditMatCost(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Reorder Point ({weightUnit})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '100' : '1'}
+                    min="0"
+                    value={editMatReorder}
+                    onChange={(e) => setEditMatReorder(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Active Content (%)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    max="100"
+                    value={editMatActivePct}
+                    onChange={(e) => setEditMatActivePct(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Storage Requirement
+                  </label>
+                  <select
+                    value={editMatStorage}
+                    onChange={(e) => setEditMatStorage(e.target.value as StorageRequirement)}
+                    className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    {STORAGE_REQS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setEditingMat(null)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:border-slate-500"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
+                >
+                  {saving ? 'Saving...' : 'Save Material Tolerance'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}

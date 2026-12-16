@@ -1,0 +1,960 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, CheckCircle2, Download, Play, Plus, Printer } from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  JobOrderPriority,
+  JobOrderStatus,
+  ManufacturingDatabase,
+  WorkstationUser
+} from '../types';
+import {
+  displayToKg,
+  downloadCsv,
+  formatKg,
+  formatWeight,
+  formatWeightNumber,
+  getMaterialStockSummary,
+  kgToDisplay
+} from '../utils/calculations';
+import { hasPermission } from '../utils/permissions';
+import { StatusLabel } from './StatusLabel';
+
+interface JobOrdersViewProps {
+  db: ManufacturingDatabase;
+  activeUser: WorkstationUser;
+  initialSelectedId?: string | null;
+  onRefresh: () => Promise<void>;
+  onOpenBatch: (batchId: string) => void;
+}
+
+export function JobOrdersView({
+  db,
+  activeUser,
+  initialSelectedId,
+  onRefresh,
+  onOpenBatch
+}: JobOrdersViewProps) {
+  const weightUnit = db.systemSettings?.weightUnit ?? 'kg';
+  const canDispatch = hasPermission(activeUser, 'action:jobDispatch');
+  const [selectedId, setSelectedId] = useState<string>(
+    initialSelectedId ?? db.jobOrders[0]?.id ?? ''
+  );
+  const [statusFilter, setStatusFilter] = useState<'All' | JobOrderStatus>('All');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const firstApprovedRecipe = db.recipes.find((r) => r.status === 'Approved') ?? db.recipes[0];
+  const [joRecipeId, setJoRecipeId] = useState(firstApprovedRecipe?.id ?? '');
+  const [joOrderRef, setJoOrderRef] = useState('');
+  const [joPriority, setJoPriority] = useState<JobOrderPriority>('Standard');
+  const [joTargetQty, setJoTargetQty] = useState(() => String(kgToDisplay(500, weightUnit)));
+  const [joBatchLimit, setJoBatchLimit] = useState(() =>
+    String(kgToDisplay(firstApprovedRecipe?.standardBatchSizeKg ?? 250, weightUnit))
+  );
+  const [joScheduledDate, setJoScheduledDate] = useState(new Date().toISOString().slice(0, 10));
+  const [joDueDate, setJoDueDate] = useState('2026-12-20');
+  const [joValidUntil, setJoValidUntil] = useState('2026-12-31');
+  const [joAutoCancelExpired, setJoAutoCancelExpired] = useState(true);
+  const [joLine, setJoLine] = useState('Station 01 - Micro & Bench Scales');
+  const [joSupervisor, setJoSupervisor] = useState('R. Chen');
+  const [joNotes, setJoNotes] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const [showSpawnModal, setShowSpawnModal] = useState(false);
+  const [spawnSizeKg, setSpawnSizeKg] = useState('250');
+  const [spawnOperator, setSpawnOperator] = useState('R. Chen');
+  const [spawnLine, setSpawnLine] = useState('Station 01 - Micro & Bench Scales');
+  const [spawnPreOp, setSpawnPreOp] = useState(true);
+  const [spawnAllergenClean, setSpawnAllergenClean] = useState(true);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSelectedId) {
+      setSelectedId(initialSelectedId);
+    }
+  }, [initialSelectedId]);
+
+  const filteredJobOrders = useMemo(() => {
+    if (statusFilter === 'All') return db.jobOrders;
+    return db.jobOrders.filter((jo) => jo.status === statusFilter);
+  }, [db.jobOrders, statusFilter]);
+
+  const selectedJo =
+    db.jobOrders.find((jo) => jo.id === selectedId) ?? filteredJobOrders[0] ?? db.jobOrders[0];
+
+  const linkedBatches = useMemo(() => {
+    if (!selectedJo) return [];
+    return db.batches.filter((b) => b.jobOrderId === selectedJo.id);
+  }, [db.batches, selectedJo]);
+
+  const activeLinkedBatches = linkedBatches.filter((b) => b.status !== 'Cancelled');
+  const batchedMassKg = activeLinkedBatches.reduce((s, b) => s + b.targetBatchSizeKg, 0);
+  const releasedYieldKg = activeLinkedBatches
+    .filter((b) => b.status === 'Released')
+    .reduce((s, b) => s + (b.actualYieldKg ?? 0), 0);
+  const remainingToBatchKg = selectedJo
+    ? Math.max(0, Math.round((selectedJo.targetTotalQtyKg - batchedMassKg) * 1000) / 1000)
+    : 0;
+
+  const spawnPreview = useMemo(() => {
+    if (!selectedJo) return [];
+    const recipe = db.recipes.find((r) => r.id === selectedJo.recipeId);
+    const sizeKg = displayToKg(Number(spawnSizeKg) || 0, weightUnit);
+    if (!recipe || sizeKg <= 0) return [];
+
+    return recipe.ingredients.map((ing) => {
+      const mat = db.materials.find((m) => m.id === ing.materialId);
+      const targetKg = Math.round(((sizeKg * ing.percentage) / 100) * 1000) / 1000;
+      const stock = getMaterialStockSummary(ing.materialId, db.lots);
+      const eligible = db.lots
+        .filter((l) => l.materialId === ing.materialId && l.qaStatus === 'Released')
+        .filter((l) => l.qtyAvailableKg - l.qtyReservedKg > 0)
+        .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+      let rem = targetKg;
+      const picked: { lotCode: string; takeKg: number; expiryDate: string }[] = [];
+      for (const lot of eligible) {
+        if (rem <= 0.0001) break;
+        const free = Math.max(0, lot.qtyAvailableKg - lot.qtyReservedKg);
+        const take = Math.round(Math.min(rem, free) * 1000) / 1000;
+        if (take > 0) {
+          picked.push({ lotCode: lot.lotCode, takeKg: take, expiryDate: lot.expiryDate });
+          rem = Math.round((rem - take) * 1000) / 1000;
+        }
+      }
+      return {
+        materialName: mat?.name ?? ing.materialId,
+        sku: mat?.sku ?? '',
+        targetKg,
+        availableKg: stock.unreservedReleasedKg,
+        picked,
+        shortfallKg: Math.max(0, rem)
+      };
+    });
+  }, [db.recipes, db.materials, db.lots, selectedJo, spawnSizeKg, weightUnit]);
+
+  const spawnHasShortfall = spawnPreview.some((p) => p.shortfallKg > 0.01);
+
+  const handleCreateJobOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateError(null);
+    setSaving(true);
+    try {
+      const created = await api.createJobOrder({
+        recipeId: joRecipeId,
+        customerOrOrderRef: joOrderRef,
+        priority: joPriority,
+        targetTotalQtyKg: displayToKg(Number(joTargetQty), weightUnit),
+        batchSizeLimitKg: displayToKg(Number(joBatchLimit), weightUnit),
+        scheduledDate: joScheduledDate,
+        dueDate: joDueDate,
+        validUntil: joValidUntil || undefined,
+        autoCancelExpired: joAutoCancelExpired,
+        productionLine: joLine,
+        supervisor: joSupervisor,
+        notes: joNotes
+      });
+      await onRefresh();
+      setSelectedId(created.id);
+      setShowCreateModal(false);
+      setJoOrderRef('');
+      setJoNotes('');
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : 'Failed to create job order.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openSpawnModal = () => {
+    if (!selectedJo) return;
+    const nextQty =
+      remainingToBatchKg > 0
+        ? Math.min(selectedJo.batchSizeLimitKg, remainingToBatchKg)
+        : selectedJo.batchSizeLimitKg;
+    setSpawnSizeKg(String(kgToDisplay(nextQty, weightUnit)));
+    setSpawnOperator(selectedJo.supervisor);
+    setSpawnLine(selectedJo.productionLine);
+    setSpawnError(null);
+    setShowSpawnModal(true);
+  };
+
+  const handleSpawnBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedJo) return;
+    setSpawnError(null);
+    setSaving(true);
+    try {
+      const result = await api.spawnBatchFromJobOrder(selectedJo.id, {
+        batchSizeKg: displayToKg(Number(spawnSizeKg), weightUnit),
+        leadOperator: spawnOperator,
+        productionLine: spawnLine,
+        plannedDate: selectedJo.scheduledDate,
+        preOpSanitationPassed: spawnPreOp,
+        allergenCleanVerified: spawnAllergenClean
+      });
+      await onRefresh();
+      setShowSpawnModal(false);
+      onOpenBatch(result.batch.id);
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : 'Failed to spawn batch from job order.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCompleteJobOrder = async () => {
+    if (!selectedJo) return;
+    setActionError(null);
+    setSaving(true);
+    try {
+      await api.updateJobOrderStatus(selectedJo.id, {
+        status: 'Completed',
+        operator: activeUser.name,
+        notes: 'Production job order closed after batch verification.'
+      });
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to update job order.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const exportJobOrderLogCsv = () => {
+    if (!selectedJo) return;
+    downloadCsv(
+      `${selectedJo.jobNumber}-batching-records.csv`,
+      ['Timestamp', 'Job Order', 'Batch #', 'Phase', 'Action', 'Details', 'Operator', 'Status'],
+      selectedJo.eventLogs.map((evt) => [
+        evt.timestamp,
+        selectedJo.jobNumber,
+        evt.batchNumber,
+        evt.phase,
+        evt.action,
+        evt.details,
+        evt.operator,
+        evt.status
+      ])
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Job Order Queue */}
+        <aside className="no-print lg:col-span-4 border border-slate-300 bg-white">
+          <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-100">
+            <div>
+              <h2 className="text-sm font-display font-semibold text-slate-900">Production Job Orders</h2>
+              <p className="text-xs text-slate-600">{db.jobOrders.length} work orders</p>
+            </div>
+            {canDispatch && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateError(null);
+                  setJoSupervisor(activeUser.name);
+                  const rec = db.recipes.find((r) => r.id === joRecipeId) ?? firstApprovedRecipe;
+                  setJoTargetQty(String(kgToDisplay(500, weightUnit)));
+                  setJoBatchLimit(String(kgToDisplay(rec?.standardBatchSizeKg ?? 250, weightUnit)));
+                  setShowCreateModal(true);
+                }}
+                className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Job Order</span>
+              </button>
+            )}
+          </div>
+
+          <div className="p-2.5 border-b border-slate-200 flex flex-wrap gap-1.5 bg-slate-50">
+            {(['All', 'Open', 'In Production', 'Completed'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                  statusFilter === st
+                    ? 'bg-[#0047B3] text-white'
+                    : 'text-slate-700 bg-white border border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+
+          <ul className="divide-y divide-slate-200 max-h-[680px] overflow-y-auto">
+            {filteredJobOrders.map((jo) => {
+              const active = selectedJo?.id === jo.id;
+              const joBatches = db.batches.filter(
+                (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+              );
+              const batchedKg = joBatches.reduce((s, b) => s + b.targetBatchSizeKg, 0);
+              return (
+                <li key={jo.id}>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(jo.id)}
+                    className={`touch-key w-full text-left p-4 transition-colors ${
+                      active ? 'bg-blue-50' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-semibold text-[#0047B3]">
+                        {jo.jobNumber}
+                      </span>
+                      <StatusLabel status={jo.status} />
+                    </div>
+                    <div className="mt-1 text-sm font-semibold text-slate-900">{jo.recipeName}</div>
+                    <div className="mt-1 text-xs text-slate-600 truncate">
+                      {jo.customerOrOrderRef}
+                    </div>
+                    <div className="mt-2 flex items-center justify-between text-xs font-mono tabular-nums text-slate-700">
+                      <span>
+                        {formatWeightNumber(batchedKg, weightUnit, 0)} / {formatWeight(jo.targetTotalQtyKg, weightUnit, 0)} batched
+                      </span>
+                      <span>
+                        {jo.validUntil ? `Valid ${jo.validUntil}` : `${joBatches.length} batch${joBatches.length === 1 ? '' : 'es'}`}
+                      </span>
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+            {filteredJobOrders.length === 0 && (
+              <li className="p-8 text-center text-xs text-slate-500">
+                No job orders match this filter.
+              </li>
+            )}
+          </ul>
+        </aside>
+
+        {/* Right Job Order Detail */}
+        {selectedJo ? (
+          <section className="print-only-full lg:col-span-8 border border-slate-300 bg-white divide-y divide-slate-200">
+            <div className="p-6 flex flex-col sm:flex-row sm:items-start justify-between gap-4 bg-slate-100">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                  <span className="font-mono font-semibold text-[#0047B3]">
+                    {selectedJo.jobNumber}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{selectedJo.priority} Priority</span>
+                  <span aria-hidden="true">·</span>
+                  <StatusLabel status={selectedJo.status} />
+                </div>
+                <h1 className="mt-1.5 text-xl font-display font-bold text-slate-900">
+                  {selectedJo.recipeName}
+                </h1>
+                <p className="mt-1 text-xs text-slate-600">
+                  {selectedJo.customerOrOrderRef} · {selectedJo.recipeCode} ({selectedJo.recipeRevision}) ·
+                  Supervisor: {selectedJo.supervisor}
+                </p>
+              </div>
+
+              <div className="no-print flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={exportJobOrderLogCsv}
+                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export Log</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print</span>
+                </button>
+                {canDispatch &&
+                  selectedJo.status !== 'Completed' &&
+                  selectedJo.status !== 'Cancelled' && (
+                    <button
+                      type="button"
+                      onClick={openSpawnModal}
+                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>
+                        {remainingToBatchKg > 0
+                          ? `Send Batch to Floor (${formatWeight(Math.min(selectedJo.batchSizeLimitKg, remainingToBatchKg), weightUnit, 0)})`
+                          : 'Spawn Additional Batch'}
+                      </span>
+                    </button>
+                  )}
+                {!canDispatch &&
+                  selectedJo.status !== 'Completed' &&
+                  selectedJo.status !== 'Cancelled' && (
+                    <span className="px-3 py-2 text-xs text-slate-600 border border-slate-300 bg-white rounded">
+                      Dispatch: Supervisor / Admin only
+                    </span>
+                  )}
+              </div>
+            </div>
+
+            {actionError && (
+              <div className="px-6 py-3 bg-red-50 text-xs text-red-800">{actionError}</div>
+            )}
+
+            {/* Production Progress Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-slate-200 text-xs">
+              <div className="p-4">
+                <div className="text-slate-600">Order Target Qty</div>
+                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-slate-900">
+                  {formatKg(selectedJo.targetTotalQtyKg, 2, weightUnit)}
+                </div>
+                <div className="text-slate-500 mt-0.5 font-mono">
+                  Max {formatKg(selectedJo.batchSizeLimitKg, 0, weightUnit)} / batch
+                </div>
+              </div>
+              <div className="p-4">
+                <div className="text-slate-600">Dispatched to Batching</div>
+                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-[#0047B3]">
+                  {formatKg(batchedMassKg, 2, weightUnit)}
+                </div>
+                <div className="text-slate-500 mt-0.5 font-mono">
+                  {remainingToBatchKg > 0
+                    ? `${formatKg(remainingToBatchKg, 2, weightUnit)} unbatched`
+                    : '100% dispatched'}
+                </div>
+              </div>
+              <div className="p-4">
+                <div className="text-slate-600">Released Finished Yield</div>
+                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-emerald-700">
+                  {formatKg(releasedYieldKg, 2, weightUnit)}
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  {activeLinkedBatches.filter((b) => b.status === 'Released').length} of{' '}
+                  {activeLinkedBatches.length} batches released
+                </div>
+              </div>
+              <div className="p-4">
+                <div className="text-slate-600">Due &amp; Validity Window</div>
+                <div className="mt-1 font-mono tabular-nums text-sm font-semibold text-slate-900">
+                  {selectedJo.dueDate}
+                </div>
+                <div className="text-slate-500 mt-0.5 font-mono">
+                  {selectedJo.validUntil
+                    ? `Valid til ${selectedJo.validUntil}${selectedJo.autoCancelExpired ? ' (Auto-cancel)' : ''}`
+                    : selectedJo.productionLine}
+                </div>
+              </div>
+            </div>
+
+            {/* Linked Batch Runs */}
+            <div className="p-6 space-y-3">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-sm font-display font-semibold text-slate-900">
+                    Linked Production Batch Runs
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Individual weighed batch runs spawned from {selectedJo.jobNumber}
+                  </p>
+                </div>
+                {canDispatch &&
+                  selectedJo.status === 'In Production' &&
+                  remainingToBatchKg === 0 &&
+                  activeLinkedBatches.length > 0 &&
+                  activeLinkedBatches.every((b) => b.status === 'Released') && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleCompleteJobOrder}
+                      className="no-print touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Mark Job Order Completed</span>
+                    </button>
+                  )}
+              </div>
+
+              {linkedBatches.length === 0 ? (
+                <div className="p-6 border border-slate-200 bg-slate-50 text-center text-xs text-slate-600">
+                  No batches dispatched yet. Tap &ldquo;Send Batch to Floor&rdquo; to reserve FEFO raw material lots and start Batch 1.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-300">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-3 px-4">Sequence &amp; Batch #</th>
+                        <th className="py-3 px-4">Finished Lot</th>
+                        <th className="py-3 px-4 text-right">Target</th>
+                        <th className="py-3 px-4 text-right">Actual Yield</th>
+                        <th className="py-3 px-4">Steps Recorded</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="no-print py-3 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {linkedBatches.map((b) => {
+                        const totalSteps = b.stepRecords?.length ?? 0;
+                        const doneSteps =
+                          b.stepRecords?.filter((s) => s.status === 'Completed').length ?? 0;
+                        return (
+                          <tr key={b.id} className="hover:bg-blue-50/40">
+                            <td className="py-3 px-4">
+                              <div className="font-mono font-semibold text-slate-900">
+                                {b.batchNumber}
+                              </div>
+                              <div className="text-slate-500 mt-0.5">
+                                {b.batchSequenceLabel ?? 'Batch Run'} · {b.leadOperator}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-slate-800">
+                              {b.finishedLotCode}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
+                              {formatKg(b.targetBatchSizeKg, 2, weightUnit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                              {b.actualYieldKg !== undefined
+                                ? formatKg(b.actualYieldKg, 2, weightUnit)
+                                : 'In Progress'}
+                            </td>
+                            <td className="py-3 px-4 font-mono tabular-nums text-slate-700">
+                              {doneSteps} / {totalSteps} SOP steps
+                            </td>
+                            <td className="py-3 px-4">
+                              <StatusLabel status={b.status} />
+                            </td>
+                            <td className="no-print py-3 px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={() => onOpenBatch(b.id)}
+                                className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
+                              >
+                                <span>Open Scale</span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Unified Event Log */}
+            <div className="p-6 space-y-3">
+              <div>
+                <h2 className="text-sm font-display font-semibold text-slate-900">
+                  Recorded Production Steps &amp; Batching Event Log
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Chronological audit trail of every job dispatch, weigh-out verification, SOP step, scale check, and QA sign-off
+                </p>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-300">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-3 px-4">Timestamp</th>
+                      <th className="py-3 px-4">Batch #</th>
+                      <th className="py-3 px-4">Phase</th>
+                      <th className="py-3 px-4">Step / Action Recorded</th>
+                      <th className="py-3 px-4">Operator</th>
+                      <th className="py-3 px-4">Result</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {selectedJo.eventLogs.map((evt) => (
+                      <tr key={evt.id} className="hover:bg-blue-50/40">
+                        <td className="py-3 px-4 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                          {evt.timestamp.slice(0, 19).replace('T', ' ')}
+                        </td>
+                        <td className="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {evt.batchNumber}
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">{evt.phase}</td>
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900">{evt.action}</div>
+                          <div className="text-slate-600 mt-0.5">{evt.details}</div>
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                          {evt.operator}
+                        </td>
+                        <td className="py-3 px-4">
+                          <StatusLabel status={evt.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <div className="lg:col-span-8 p-12 border border-slate-300 bg-white text-center text-sm text-slate-500">
+            Select or create a production job order to dispatch batches and record every step.
+          </div>
+        )}
+      </div>
+
+      {/* Create Job Order Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg max-w-xl w-full max-h-[90vh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b-2 border-[#003380] bg-[#0047B3] text-white flex items-center justify-between">
+              <h2 className="text-base font-display font-semibold text-white">
+                Create Production Job Order
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="touch-key px-3 py-1.5 text-xs font-medium text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleCreateJobOrder} className="p-6 overflow-y-auto space-y-4">
+              {createError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {createError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Master Formulation (Approved Only)
+                </label>
+                <select
+                  value={joRecipeId}
+                  onChange={(e) => {
+                    const rec = db.recipes.find((r) => r.id === e.target.value);
+                    setJoRecipeId(e.target.value);
+                    if (rec) setJoBatchLimit(String(kgToDisplay(rec.standardBatchSizeKg, weightUnit)));
+                  }}
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                >
+                  {db.recipes.map((r) => (
+                    <option key={r.id} value={r.id} disabled={r.status !== 'Approved'}>
+                      {r.code} ({r.revision}) — {r.name} {r.status !== 'Approved' ? `[${r.status} - Locked]` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Customer PO / Production Reference
+                  </label>
+                  <input
+                    required
+                    value={joOrderRef}
+                    onChange={(e) => setJoOrderRef(e.target.value)}
+                    placeholder="e.g., PO-10420 (Whole Foods West)"
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+                  <select
+                    value={joPriority}
+                    onChange={(e) => setJoPriority(e.target.value as JobOrderPriority)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  >
+                    <option value="Standard">Standard</option>
+                    <option value="Rush">Rush</option>
+                    <option value="Scheduled">Scheduled</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Total Order Qty ({weightUnit})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '100' : '1'}
+                    min="1"
+                    value={joTargetQty}
+                    onChange={(e) => setJoTargetQty(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Max Batch Size ({weightUnit})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '100' : '1'}
+                    min="1"
+                    value={joBatchLimit}
+                    onChange={(e) => setJoBatchLimit(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Planned Batches
+                  </label>
+                  <div className="touch-key px-3 py-2 text-sm font-mono tabular-nums bg-slate-100 border border-slate-300 rounded text-slate-900 flex items-center">
+                    {Math.max(
+                      1,
+                      Math.ceil((Number(joTargetQty) || 0) / Math.max(1, Number(joBatchLimit) || 1))
+                    )}{' '}
+                    batches
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Scheduled Start
+                  </label>
+                  <input
+                    required
+                    type="date"
+                    value={joScheduledDate}
+                    onChange={(e) => setJoScheduledDate(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Due Date</label>
+                  <input
+                    required
+                    type="date"
+                    value={joDueDate}
+                    onChange={(e) => setJoDueDate(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Order Valid Until
+                  </label>
+                  <input
+                    type="date"
+                    value={joValidUntil}
+                    onChange={(e) => setJoValidUntil(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Supervisor</label>
+                  <input
+                    required
+                    value={joSupervisor}
+                    onChange={(e) => setJoSupervisor(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Weighing Station
+                  </label>
+                  <input
+                    required
+                    value={joLine}
+                    onChange={(e) => setJoLine(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <label className="touch-key inline-flex items-center gap-2 px-3 py-2 border border-slate-300 bg-slate-50 rounded text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={joAutoCancelExpired}
+                    onChange={(e) => setJoAutoCancelExpired(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-400 text-[#0047B3]"
+                  />
+                  <span>Auto-cancel Open order if past Valid Until date</span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Work Order Instructions / Notes
+                </label>
+                <input
+                  value={joNotes}
+                  onChange={(e) => setJoNotes(e.target.value)}
+                  placeholder="Packaging format, tote configuration, allergen changeover notes..."
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
+                >
+                  {saving ? 'Creating...' : 'Create Job Order'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Spawn Batch Modal */}
+      {showSpawnModal && selectedJo && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-300 rounded-lg max-w-3xl w-full max-h-[90vh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b-2 border-[#003380] bg-[#0047B3] text-white flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-display font-semibold text-white">
+                  Dispatch Next Batch from {selectedJo.jobNumber}
+                </h2>
+                <p className="text-xs text-blue-100 mt-0.5">
+                  {selectedJo.recipeName} · Remaining unbatched: {formatKg(remainingToBatchKg, 2, weightUnit)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSpawnModal(false)}
+                className="touch-key px-3 py-1.5 text-xs font-medium text-blue-100 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleSpawnBatch} className="p-6 overflow-y-auto space-y-5">
+              {spawnError && (
+                <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                  {spawnError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Batch Weight ({weightUnit})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    step={weightUnit === 'g' ? '100' : '0.5'}
+                    min="1"
+                    value={spawnSizeKg}
+                    onChange={(e) => setSpawnSizeKg(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Lead Operator
+                  </label>
+                  <input
+                    required
+                    value={spawnOperator}
+                    onChange={(e) => setSpawnOperator(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Weighing Station
+                  </label>
+                  <input
+                    required
+                    value={spawnLine}
+                    onChange={(e) => setSpawnLine(e.target.value)}
+                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-6 py-2.5 border-y border-slate-200 text-xs">
+                <label className="inline-flex items-center gap-2 text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={spawnPreOp}
+                    onChange={(e) => setSpawnPreOp(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-400 bg-white text-[#0047B3]"
+                  />
+                  <span>Pre-Op Sanitation Verified</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={spawnAllergenClean}
+                    onChange={(e) => setSpawnAllergenClean(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-400 bg-white text-[#0047B3]"
+                  />
+                  <span>Allergen Changeover Swab Verified</span>
+                </label>
+              </div>
+
+              <div className="border border-slate-300 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2 px-3">Ingredient</th>
+                      <th className="py-2 px-3 text-right">Required</th>
+                      <th className="py-2 px-3">FEFO Lot(s)</th>
+                      <th className="py-2 px-3 text-right">Stock</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {spawnPreview.map((row) => (
+                      <tr key={row.sku}>
+                        <td className="py-2 px-3 font-medium text-slate-900">{row.materialName}</td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
+                          {formatWeight(row.targetKg, weightUnit, 3)}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-slate-700">
+                          {row.picked.length > 0
+                            ? row.picked.map((p) => `${p.lotCode} (${formatWeight(p.takeKg, weightUnit, 2)})`).join(', ')
+                            : 'None available'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          {row.shortfallKg > 0.01 ? (
+                            <span className="text-red-700 font-semibold">
+                              Short {formatWeight(row.shortfallKg, weightUnit, 2)}
+                            </span>
+                          ) : (
+                            <span className="text-emerald-700 font-semibold">OK</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSpawnModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || spawnHasShortfall}
+                  className="touch-key inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-40"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{saving ? 'Dispatching...' : 'Reserve FEFO Lots & Start Batch'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

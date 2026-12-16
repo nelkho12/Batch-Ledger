@@ -1,0 +1,6 @@
+{
+  "name": "BatchLedger",
+  "description": "Food manufacturing recipes, formulation batching, lot-level inventory tracking, and compliance documentation platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

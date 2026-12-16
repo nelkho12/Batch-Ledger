@@ -1,0 +1,576 @@
+import type {
+  BatchRun,
+  InventoryLot,
+  JobOrder,
+  JobOrderPriority,
+  JobOrderStatus,
+  ManufacturingDatabase,
+  PermissionKey,
+  QaStatus,
+  RawMaterial,
+  Recipe,
+  ScaleCalibrationRecord,
+  ScaleConnectionConfig,
+  ScaleDevice,
+  ScaleLiveReading,
+  ScaleRoutineTestPlan,
+  ScaleTestResult,
+  ScaleTestType,
+  ScaleVerificationStandard,
+  StepRecordStatus,
+  SystemSettings,
+  UserGroupRole,
+  WeightDisplayUnit,
+  WorkstationUser
+} from '../types';
+
+// Session token lives strictly in JS memory (never localStorage/sessionStorage)
+let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(options?.headers as Record<string, string> | undefined)
+  };
+  if (inMemoryToken) {
+    headers.Authorization = `Bearer ${inMemoryToken}`;
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers
+  });
+
+  if (response.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/setup')) {
+    unauthorizedHandler?.();
+  }
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error((payload as { error?: string }).error || `Request failed (${response.status})`);
+  }
+  return payload as T;
+}
+
+export interface AuthStatusResponse {
+  setupRequired: boolean;
+  envAdminConfigured: boolean;
+  users: WorkstationUser[];
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  user: WorkstationUser;
+}
+
+export const api = {
+  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+
+  setupTerminalAuth: (data: { userPins: Record<string, string>; defaultUserId?: string }) =>
+    requestJson<AuthSessionResponse>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  login: (data: { userId?: string; badgeBarcode?: string; pin: string }) =>
+    requestJson<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  logout: () =>
+    requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST'
+    }),
+
+  createUser: (data: {
+    name: string;
+    role: UserGroupRole;
+    badgeBarcode: string;
+    pin: string;
+    functionAccess?: PermissionKey[];
+  }) =>
+    requestJson<WorkstationUser>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  updateUser: (
+    userId: string,
+    data: {
+      name?: string;
+      role?: UserGroupRole;
+      badgeBarcode?: string;
+      pin?: string;
+      functionAccess?: PermissionKey[];
+    }
+  ) =>
+    requestJson<WorkstationUser>(`/api/users/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  getState: () => requestJson<ManufacturingDatabase>('/api/state'),
+
+  updateSystemSettings: (data: { weightUnit: WeightDisplayUnit }) =>
+    requestJson<SystemSettings>('/api/system-settings', {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  downloadXmlExport: async () => {
+    const headers: Record<string, string> = {};
+    if (inMemoryToken) {
+      headers.Authorization = `Bearer ${inMemoryToken}`;
+    }
+    const res = await fetch('/api/export/xml', { headers });
+    if (!res.ok) {
+      const payload = await res.json().catch(() => ({}));
+      throw new Error((payload as { error?: string }).error || `Export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `batchledger-export-${new Date().toISOString().slice(0, 10)}.xml`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  createMaterial: (data: Omit<RawMaterial, 'id'>) =>
+    requestJson<RawMaterial>('/api/materials', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  updateMaterial: (
+    materialId: string,
+    data: Partial<Omit<RawMaterial, 'id' | 'sku'>> & { syncDraftRecipes?: boolean }
+  ) =>
+    requestJson<RawMaterial>(`/api/materials/${materialId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  receiveLot: (data: {
+    materialId: string;
+    lotCode: string;
+    supplierName: string;
+    coaNumber: string;
+    receivedDate: string;
+    expiryDate: string;
+    qtyInitialKg: number;
+    unitCostPerKg: number;
+    qaStatus: QaStatus;
+    storageZone: string;
+    poReference?: string;
+    operator?: string;
+    qaNotes?: string;
+  }) =>
+    requestJson<InventoryLot>('/api/lots', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  updateLotQa: (
+    lotId: string,
+    data: {
+      qaStatus?: QaStatus;
+      qaVerifiedBy?: string;
+      qaNotes?: string;
+      adjustDeltaKg?: number;
+      adjustmentReason?: string;
+    }
+  ) =>
+    requestJson<InventoryLot>(`/api/lots/${lotId}/qa`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  createRecipe: (data: Omit<Recipe, 'id' | 'updatedAt'> & { changeSummary?: string }) =>
+    requestJson<Recipe>('/api/recipes', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  updateRecipe: (recipeId: string, data: Partial<Recipe> & { changeSummary?: string }) =>
+    requestJson<Recipe>(`/api/recipes/${recipeId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data)
+    }),
+
+  reviseRecipe: (
+    recipeId: string,
+    data: { newRevision?: string; changeSummary?: string; restoreFromSnapshotId?: string }
+  ) =>
+    requestJson<Recipe>(`/api/recipes/${recipeId}/revise`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  transitionRecipeWorkflow: (
+    recipeId: string,
+    data: { action: 'submit_qa' | 'approve' | 'reject' | 'archive'; comment?: string }
+  ) =>
+    requestJson<Recipe>(`/api/recipes/${recipeId}/workflow`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  createJobOrder: (data: {
+    recipeId: string;
+    customerOrOrderRef: string;
+    priority: JobOrderPriority;
+    targetTotalQtyKg: number;
+    batchSizeLimitKg: number;
+    scheduledDate: string;
+    dueDate: string;
+    validUntil?: string;
+    autoCancelExpired?: boolean;
+    productionLine: string;
+    supervisor: string;
+    notes?: string;
+  }) =>
+    requestJson<JobOrder>('/api/job-orders', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  spawnBatchFromJobOrder: (
+    jobOrderId: string,
+    data: {
+      batchSizeKg?: number;
+      leadOperator?: string;
+      productionLine?: string;
+      plannedDate?: string;
+      preOpSanitationPassed?: boolean;
+      allergenCleanVerified?: boolean;
+    }
+  ) =>
+    requestJson<{ jobOrder: JobOrder; batch: BatchRun }>(`/api/job-orders/${jobOrderId}/spawn-batch`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  updateJobOrderStatus: (
+    jobOrderId: string,
+    data: { status: JobOrderStatus; operator?: string; notes?: string }
+  ) =>
+    requestJson<JobOrder>(`/api/job-orders/${jobOrderId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  startBatch: (data: {
+    recipeId: string;
+    jobOrderId?: string;
+    targetBatchSizeKg: number;
+    productionLine: string;
+    leadOperator: string;
+    plannedDate: string;
+    preOpSanitationPassed: boolean;
+    allergenCleanVerified: boolean;
+    customAllocations?: { materialId: string; lotsUsed: { lotId: string; allocatedKg: number }[] }[];
+  }) =>
+    requestJson<BatchRun>('/api/batches', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  recordBatchStep: (
+    batchId: string,
+    stepId: string,
+    data: {
+      actualObservation: string;
+      status: StepRecordStatus;
+      operator: string;
+      notes?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/steps/${stepId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  weighBatchIngredient: (
+    batchId: string,
+    data: {
+      materialId: string;
+      lotId: string;
+      actualWeighedKg: number;
+      verified: boolean;
+      operator?: string;
+      scaleId?: string;
+      preWeighed?: boolean;
+      operatorNotes?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/weigh`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  updateBatchIngredientTolerance: (
+    batchId: string,
+    data: { materialId: string; tolerancePct: number }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/tolerance`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  partialWeighBatchIngredient: (
+    batchId: string,
+    data: {
+      materialId: string;
+      lotId: string;
+      partialKg: number;
+      nextLotId?: string;
+      operator?: string;
+      scaleId?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/partial-weigh`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  recalculateOverdose: (
+    batchId: string,
+    data: {
+      materialId: string;
+      lotId: string;
+      actualWeighedKg: number;
+      operator: string;
+      secondSigner: string;
+      secondSignerRole?: UserGroupRole;
+      scaleId?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/recalculate-overdose`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  resizeAdjustBatch: (
+    batchId: string,
+    data: {
+      mode: 'resize' | 'check_adjust';
+      newTargetBatchSizeKg: number;
+      operator: string;
+      secondSigner?: string;
+      secondSignerRole?: UserGroupRole;
+      checkReadingNote?: string;
+      linearCorrection?: boolean;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/resize-adjust`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  toggleBatchPause: (
+    batchId: string,
+    data: { paused?: boolean; operator?: string; reason?: string }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/pause`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  updateBatchPicking: (
+    batchId: string,
+    data: {
+      materialId?: string;
+      lotCode?: string;
+      picked?: boolean;
+      verifyAll?: boolean;
+      operator?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/picking`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  updateBatchCollation: (
+    batchId: string,
+    data: {
+      itemId?: string;
+      containerCode?: string;
+      collated?: boolean;
+      verifyAll?: boolean;
+      vesselRef?: string;
+      operator?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/collation`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  signBatchSecondSignature: (
+    batchId: string,
+    data: {
+      signedBy: string;
+      role: UserGroupRole;
+      reason: string;
+      primaryOperator?: string;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/second-signature`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  logBatchCcp: (
+    batchId: string,
+    data: {
+      ccpId?: string;
+      stepName?: string;
+      criticalLimit?: string;
+      actualReading?: string;
+      passed?: boolean;
+      checkedBy?: string;
+      preOpSanitationPassed?: boolean;
+      allergenCleanVerified?: boolean;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/ccp`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  completeBatch: (batchId: string, data: { actualYieldKg: number; operator: string }) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/complete`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  qaReleaseBatch: (
+    batchId: string,
+    data: {
+      decision: 'Released' | 'Rejected';
+      qaReleaseBy: string;
+      qaReleaseNotes: string;
+      secondSigner?: string;
+      secondSignerRole?: UserGroupRole;
+    }
+  ) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/qa-release`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  cancelBatch: (batchId: string) =>
+    requestJson<BatchRun>(`/api/batches/${batchId}/cancel`, {
+      method: 'POST'
+    }),
+
+  createScale: (data: {
+    name: string;
+    model: string;
+    category: ScaleDevice['category'];
+    minKg: number;
+    maxKg: number;
+    readabilityKg: number;
+    testWeightKg: number;
+    toleranceG: number;
+    calibrationStatus?: 'Calibrated' | 'Due Soon';
+    certificateNumber?: string;
+    certificateExpiryDate?: string;
+    routineTestPlan?: ScaleRoutineTestPlan;
+    connectionConfig?: ScaleConnectionConfig;
+  }) =>
+    requestJson<ScaleDevice>('/api/scales', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  deleteScale: (scaleId: string) =>
+    requestJson<{ deletedId: string }>(`/api/scales/${scaleId}`, {
+      method: 'DELETE'
+    }),
+
+  calibrateScale: (
+    scaleId: string,
+    data: {
+      referenceWeightKg?: number;
+      measuredWeightKg?: number;
+      weightChecks?: {
+        label?: string;
+        weightClass?: string;
+        weightSerial?: string;
+        referenceWeightKg: number;
+        measuredWeightKg: number;
+      }[];
+      testWeightClass?: string;
+      testWeightSerial?: string;
+      certificateNumber?: string;
+      certificateExpiryDate?: string;
+      operator: string;
+      notes?: string;
+      standard?: ScaleVerificationStandard;
+      testType?: ScaleTestType;
+      frequencyHours?: number;
+    }
+  ) =>
+    requestJson<{ scale: ScaleDevice; record: ScaleCalibrationRecord }>(
+      `/api/scales/${scaleId}/calibrate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data)
+      }
+    ),
+
+  updateScaleConnection: (scaleId: string, config: ScaleConnectionConfig) =>
+    requestJson<ScaleDevice>(`/api/scales/${scaleId}/connection`, {
+      method: 'PUT',
+      body: JSON.stringify(config)
+    }),
+
+  testScaleConnection: (scaleId: string, connectionConfig?: ScaleConnectionConfig) =>
+    requestJson<ScaleTestResult>(`/api/scales/${scaleId}/test`, {
+      method: 'POST',
+      body: JSON.stringify(connectionConfig ? { connectionConfig } : {})
+    }),
+
+  readScaleLive: (scaleId: string) =>
+    requestJson<ScaleLiveReading>(`/api/scales/${scaleId}/read`, {
+      method: 'POST'
+    }),
+
+  sendScaleCommand: (scaleId: string, command: 'ZERO' | 'TARE') =>
+    requestJson<{ ok: boolean; simulated?: boolean; latencyMs: number; rawTx: string; rawRx: string }>(
+      `/api/scales/${scaleId}/command`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ command })
+      }
+    ),
+
+  importData: (data: {
+    kind: 'materials' | 'jobOrders';
+    records: Record<string, unknown>[];
+    operator: string;
+  }) =>
+    requestJson<{ importedCount: number }>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    })
+};
