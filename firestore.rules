@@ -1,0 +1,799 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwnPlant(plantId) {
+      return isVerifiedUser() && plantId == request.auth.uid;
+    }
+
+    function isOwnOrLegacyMainRead(plantId) {
+      return isVerifiedUser() && (plantId == request.auth.uid || plantId == 'main');
+    }
+
+    function validCreateTimestamps(data) {
+      return data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function validUpdateTimestamps(data) {
+      return data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    function isOptionalBoundedString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    function isBoundedMapList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || arr[0] is map);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPlantWorkspace(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.weightUnit in ['kg', 'g'] &&
+        data.authSetupComplete is bool &&
+        isOptionalBoundedString(data, 'updatedBy', 120) &&
+        isOptionalBoundedString(data, 'updatedAtIso', 40);
+    }
+
+    function isValidRawMaterial(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'sku', 'name', 'category', 'defaultUnitCostPerKg',
+          'reorderPointKg', 'allergens', 'storageRequirement', 'nutritionPer100g',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'sku', 'name', 'category', 'defaultUnitCostPerKg',
+          'reorderPointKg', 'allergens', 'storageRequirement', 'defaultTolerancePct',
+          'activeContentPct', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
+          'ghsSafetyText', 'barcode', 'nutritionPer100g', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        data.defaultUnitCostPerKg is number && data.defaultUnitCostPerKg >= 0 &&
+        data.reorderPointKg is number && data.reorderPointKg >= 0 &&
+        isBoundedStringList(data.allergens, 15) &&
+        data.storageRequirement is string && data.storageRequirement.size() >= 1 && data.storageRequirement.size() <= 80 &&
+        isOptionalNumber(data, 'defaultTolerancePct') &&
+        isOptionalNumber(data, 'activeContentPct') &&
+        isOptionalBool(data, 'preWeighedBag') &&
+        isOptionalNumber(data, 'bagWeightKg') &&
+        (!('ghsHazards' in data) || isBoundedStringList(data.ghsHazards, 10)) &&
+        isOptionalBoundedString(data, 'ghsSafetyText', 300) &&
+        isOptionalBoundedString(data, 'barcode', 120) &&
+        data.nutritionPer100g is map;
+    }
+
+    function isValidInventoryLot(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'lotCode', 'materialId', 'supplierName', 'coaNumber',
+          'receivedDate', 'expiryDate', 'qtyInitialKg', 'qtyAvailableKg',
+          'qtyReservedKg', 'unitCostPerKg', 'qaStatus', 'storageZone',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'lotCode', 'materialId', 'supplierName', 'coaNumber',
+          'receivedDate', 'expiryDate', 'qtyInitialKg', 'qtyAvailableKg',
+          'qtyReservedKg', 'unitCostPerKg', 'qaStatus', 'qaVerifiedBy', 'qaNotes',
+          'storageZone', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.lotCode is string && data.lotCode.size() >= 1 && data.lotCode.size() <= 80 &&
+        isValidId(data.materialId) &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 160 &&
+        data.coaNumber is string && data.coaNumber.size() <= 100 &&
+        data.receivedDate is string && data.receivedDate.size() <= 32 &&
+        data.expiryDate is string && data.expiryDate.size() <= 32 &&
+        data.qtyInitialKg is number && data.qtyInitialKg >= 0 &&
+        data.qtyAvailableKg is number && data.qtyAvailableKg >= 0 &&
+        data.qtyReservedKg is number && data.qtyReservedKg >= 0 &&
+        data.unitCostPerKg is number && data.unitCostPerKg >= 0 &&
+        data.qaStatus in ['Released', 'Quarantine', 'Hold', 'Rejected'] &&
+        isOptionalBoundedString(data, 'qaVerifiedBy', 120) &&
+        isOptionalBoundedString(data, 'qaNotes', 400) &&
+        data.storageZone is string && data.storageZone.size() <= 100;
+    }
+
+    function isValidRecipe(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'code', 'name', 'revision', 'status', 'category',
+          'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays', 'targetSpecs',
+          'storageInstructions', 'ingredients', 'ccpSteps', 'updatedAtIso',
+          'approvedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'code', 'name', 'revision', 'status', 'confidential',
+          'category', 'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
+          'targetSpecs', 'storageInstructions', 'ingredients', 'processSteps',
+          'ccpSteps', 'updatedAtIso', 'approvedBy', 'submittedForQaAt',
+          'submittedForQaBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.revision is string && data.revision.size() >= 1 && data.revision.size() <= 32 &&
+        data.status in ['Draft', 'Pending QA', 'Approved', 'Archived'] &&
+        isOptionalBool(data, 'confidential') &&
+        data.category is string && data.category.size() <= 80 &&
+        data.standardBatchSizeKg is number && data.standardBatchSizeKg > 0 &&
+        data.expectedYieldPct is number &&
+        data.shelfLifeDays is number &&
+        data.targetSpecs is map &&
+        data.storageInstructions is string && data.storageInstructions.size() <= 400 &&
+        isBoundedMapList(data.ingredients, 100) &&
+        (!('processSteps' in data) || isBoundedMapList(data.processSteps, 60)) &&
+        isBoundedMapList(data.ccpSteps, 40) &&
+        data.updatedAtIso is string && data.updatedAtIso.size() <= 40 &&
+        data.approvedBy is string && data.approvedBy.size() <= 120 &&
+        isOptionalBoundedString(data, 'submittedForQaAt', 40) &&
+        isOptionalBoundedString(data, 'submittedForQaBy', 120);
+    }
+
+    function isValidRecipeApproval(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'recipeId', 'timestamp', 'revision', 'action',
+          'toStatus', 'actor', 'actorRole', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'recipeId', 'timestamp', 'revision', 'action',
+          'fromStatus', 'toStatus', 'actor', 'actorRole', 'comment',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.recipeId) &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.revision is string && data.revision.size() <= 32 &&
+        data.action is string && data.action.size() <= 64 &&
+        isOptionalBoundedString(data, 'fromStatus', 32) &&
+        data.toStatus in ['Draft', 'Pending QA', 'Approved', 'Archived'] &&
+        data.actor is string && data.actor.size() <= 120 &&
+        data.actorRole is string && data.actorRole.size() <= 64 &&
+        isOptionalBoundedString(data, 'comment', 400);
+    }
+
+    function isValidRecipeRevision(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'recipeId', 'revision', 'status', 'updatedAtIso',
+          'approvedBy', 'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
+          'ingredients', 'changeSummary', 'savedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'recipeId', 'revision', 'status', 'updatedAtIso',
+          'approvedBy', 'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
+          'confidential', 'ingredients', 'changeSummary', 'savedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.recipeId) &&
+        data.revision is string && data.revision.size() <= 32 &&
+        data.status in ['Draft', 'Pending QA', 'Approved', 'Archived'] &&
+        data.updatedAtIso is string && data.updatedAtIso.size() <= 40 &&
+        data.approvedBy is string && data.approvedBy.size() <= 120 &&
+        data.standardBatchSizeKg is number && data.standardBatchSizeKg > 0 &&
+        data.expectedYieldPct is number &&
+        data.shelfLifeDays is number &&
+        isOptionalBool(data, 'confidential') &&
+        isBoundedMapList(data.ingredients, 100) &&
+        data.changeSummary is string && data.changeSummary.size() <= 400 &&
+        data.savedBy is string && data.savedBy.size() <= 120;
+    }
+
+    function isValidJobOrder(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'jobNumber', 'recipeId', 'recipeCode', 'recipeName',
+          'recipeRevision', 'customerOrOrderRef', 'priority', 'status',
+          'targetTotalQtyKg', 'batchSizeLimitKg', 'scheduledDate', 'dueDate',
+          'productionLine', 'supervisor', 'notes', 'createdAtIso', 'batchIds',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'jobNumber', 'recipeId', 'recipeCode', 'recipeName',
+          'recipeRevision', 'customerOrOrderRef', 'priority', 'status',
+          'targetTotalQtyKg', 'batchSizeLimitKg', 'scheduledDate', 'dueDate',
+          'validUntil', 'autoCancelExpired', 'productionLine', 'supervisor',
+          'notes', 'createdAtIso', 'completedAt', 'batchIds',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.jobNumber is string && data.jobNumber.size() >= 1 && data.jobNumber.size() <= 64 &&
+        isValidId(data.recipeId) &&
+        data.recipeCode is string && data.recipeCode.size() <= 64 &&
+        data.recipeName is string && data.recipeName.size() <= 160 &&
+        data.recipeRevision is string && data.recipeRevision.size() <= 32 &&
+        data.customerOrOrderRef is string && data.customerOrOrderRef.size() <= 200 &&
+        data.priority in ['Standard', 'Rush', 'Scheduled'] &&
+        data.status in ['Open', 'In Production', 'QA Hold', 'Completed', 'Cancelled'] &&
+        data.targetTotalQtyKg is number && data.targetTotalQtyKg > 0 &&
+        data.batchSizeLimitKg is number && data.batchSizeLimitKg > 0 &&
+        data.scheduledDate is string && data.scheduledDate.size() <= 32 &&
+        data.dueDate is string && data.dueDate.size() <= 32 &&
+        isOptionalBoundedString(data, 'validUntil', 32) &&
+        isOptionalBool(data, 'autoCancelExpired') &&
+        data.productionLine is string && data.productionLine.size() <= 120 &&
+        data.supervisor is string && data.supervisor.size() <= 120 &&
+        data.notes is string && data.notes.size() <= 1500 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+        isOptionalBoundedString(data, 'completedAt', 40) &&
+        isBoundedStringList(data.batchIds, 100);
+    }
+
+    function isValidJobOrderEventLog(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'jobOrderId', 'timestamp', 'batchNumber',
+          'phase', 'action', 'details', 'operator', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'jobOrderId', 'timestamp', 'batchNumber',
+          'phase', 'action', 'details', 'operator', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.jobOrderId) &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.batchNumber is string && data.batchNumber.size() <= 64 &&
+        data.phase is string && data.phase.size() <= 64 &&
+        data.action is string && data.action.size() <= 160 &&
+        data.details is string && data.details.size() <= 600 &&
+        data.operator is string && data.operator.size() <= 120 &&
+        data.status in ['Pending', 'In Progress', 'Completed', 'Deviation'];
+    }
+
+    function isValidBatchRun(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'batchNumber', 'finishedLotCode', 'recipeId',
+          'recipeCode', 'recipeName', 'recipeRevision', 'status', 'productionLine',
+          'leadOperator', 'plannedDate', 'targetBatchSizeKg', 'allergensDeclared',
+          'allocations', 'stepRecords', 'ccpLogs', 'preOpSanitationPassed',
+          'allergenCleanVerified', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'batchNumber', 'finishedLotCode', 'jobOrderId',
+          'jobNumber', 'batchSequenceLabel', 'recipeId', 'recipeCode', 'recipeName',
+          'recipeRevision', 'status', 'productionLine', 'leadOperator', 'plannedDate',
+          'startedAt', 'completedAt', 'targetBatchSizeKg', 'actualYieldKg',
+          'yieldVariancePct', 'expiryDate', 'allergensDeclared', 'allocations',
+          'stepRecords', 'ccpLogs', 'preOpSanitationPassed', 'allergenCleanVerified',
+          'paused', 'pausedAt', 'pausedBy', 'overdosageRecalculated', 'recalcFactor',
+          'linearResizeApplied', 'checkAndAdjustNotes', 'pickingVerified',
+          'pickingItems', 'collationVerified', 'collationItems', 'collationVessel',
+          'secondSignature', 'qaReleaseBy', 'qaReleaseAt', 'qaReleaseNotes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.batchNumber is string && data.batchNumber.size() >= 1 && data.batchNumber.size() <= 64 &&
+        data.finishedLotCode is string && data.finishedLotCode.size() <= 80 &&
+        isOptionalBoundedString(data, 'jobOrderId', 128) &&
+        isOptionalBoundedString(data, 'jobNumber', 64) &&
+        isOptionalBoundedString(data, 'batchSequenceLabel', 64) &&
+        isValidId(data.recipeId) &&
+        data.recipeCode is string && data.recipeCode.size() <= 64 &&
+        data.recipeName is string && data.recipeName.size() <= 160 &&
+        data.recipeRevision is string && data.recipeRevision.size() <= 32 &&
+        data.status in ['Planned', 'In Progress', 'Weighing', 'Mixing', 'QA Review', 'Released', 'Rejected', 'Cancelled'] &&
+        data.productionLine is string && data.productionLine.size() <= 120 &&
+        data.leadOperator is string && data.leadOperator.size() <= 120 &&
+        data.plannedDate is string && data.plannedDate.size() <= 32 &&
+        isOptionalBoundedString(data, 'startedAt', 40) &&
+        isOptionalBoundedString(data, 'completedAt', 40) &&
+        data.targetBatchSizeKg is number && data.targetBatchSizeKg > 0 &&
+        isOptionalNumber(data, 'actualYieldKg') &&
+        isOptionalNumber(data, 'yieldVariancePct') &&
+        isOptionalBoundedString(data, 'expiryDate', 32) &&
+        isBoundedStringList(data.allergensDeclared, 15) &&
+        isBoundedMapList(data.allocations, 150) &&
+        isBoundedMapList(data.stepRecords, 60) &&
+        isBoundedMapList(data.ccpLogs, 40) &&
+        data.preOpSanitationPassed is bool &&
+        data.allergenCleanVerified is bool &&
+        isOptionalBool(data, 'paused') &&
+        isOptionalBoundedString(data, 'pausedAt', 40) &&
+        isOptionalBoundedString(data, 'pausedBy', 120) &&
+        isOptionalBool(data, 'overdosageRecalculated') &&
+        isOptionalNumber(data, 'recalcFactor') &&
+        isOptionalBool(data, 'linearResizeApplied') &&
+        isOptionalBoundedString(data, 'checkAndAdjustNotes', 400) &&
+        isOptionalBool(data, 'pickingVerified') &&
+        (!('pickingItems' in data) || isBoundedMapList(data.pickingItems, 150)) &&
+        isOptionalBool(data, 'collationVerified') &&
+        (!('collationItems' in data) || isBoundedMapList(data.collationItems, 150)) &&
+        isOptionalBoundedString(data, 'collationVessel', 120) &&
+        (!('secondSignature' in data) || data.secondSignature is map) &&
+        isOptionalBoundedString(data, 'qaReleaseBy', 120) &&
+        isOptionalBoundedString(data, 'qaReleaseAt', 40) &&
+        isOptionalBoundedString(data, 'qaReleaseNotes', 400);
+    }
+
+    function isValidStockMovement(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'timestamp', 'type', 'lotId', 'lotCode',
+          'materialId', 'materialName', 'deltaKg', 'balanceAfterKg',
+          'referenceId', 'operator', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'timestamp', 'type', 'lotId', 'lotCode',
+          'materialId', 'materialName', 'deltaKg', 'balanceAfterKg',
+          'referenceId', 'operator', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.type in ['Receive', 'Batch Consume', 'QA Adjustment', 'Scrap / Waste'] &&
+        isValidId(data.lotId) &&
+        data.lotCode is string && data.lotCode.size() <= 80 &&
+        isValidId(data.materialId) &&
+        data.materialName is string && data.materialName.size() <= 160 &&
+        data.deltaKg is number &&
+        data.balanceAfterKg is number &&
+        data.referenceId is string && data.referenceId.size() <= 120 &&
+        data.operator is string && data.operator.size() <= 120 &&
+        data.notes is string && data.notes.size() <= 400;
+    }
+
+    function isValidScaleDevice(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'model', 'category', 'minKg', 'maxKg',
+          'readabilityKg', 'testWeightKg', 'toleranceG', 'calibrationStatus',
+          'lastCalibratedAt', 'nextCalibrationDue', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'model', 'category', 'minKg', 'maxKg',
+          'readabilityKg', 'testWeightKg', 'toleranceG', 'calibrationStatus',
+          'lastCalibratedAt', 'nextCalibrationDue', 'certificateNumber', 'certificateExpiryDate',
+          'routineTestPlan', 'connectionConfig', 'connectionStatus',
+          'lastReadingKg', 'lastCommunicationAt', 'lastError',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.model is string && data.model.size() <= 120 &&
+        data.category in ['Micro Balance', 'Bench Scale', 'Floor Scale'] &&
+        data.minKg is number && data.minKg >= 0 &&
+        data.maxKg is number && data.maxKg > 0 &&
+        data.readabilityKg is number && data.readabilityKg > 0 &&
+        data.testWeightKg is number && data.testWeightKg > 0 &&
+        data.toleranceG is number && data.toleranceG > 0 &&
+        data.calibrationStatus in ['Calibrated', 'Due Soon', 'Out of Tolerance'] &&
+        data.lastCalibratedAt is string && data.lastCalibratedAt.size() <= 40 &&
+        data.nextCalibrationDue is string && data.nextCalibrationDue.size() <= 40 &&
+        isOptionalBoundedString(data, 'certificateNumber', 80) &&
+        isOptionalBoundedString(data, 'certificateExpiryDate', 32) &&
+        (!('routineTestPlan' in data) || data.routineTestPlan is map) &&
+        (!('connectionConfig' in data) || data.connectionConfig is map) &&
+        (!('connectionStatus' in data) || data.connectionStatus in ['Connected', 'Disconnected', 'Simulated', 'Error']) &&
+        isOptionalNumber(data, 'lastReadingKg') &&
+        isOptionalBoundedString(data, 'lastCommunicationAt', 40) &&
+        isOptionalBoundedString(data, 'lastError', 500);
+    }
+
+    function isValidScaleCalibrationRecord(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'scaleId', 'scaleName', 'timestamp',
+          'referenceWeightKg', 'measuredWeightKg', 'deviationG', 'passed',
+          'operator', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'scaleId', 'scaleName', 'timestamp',
+          'referenceWeightKg', 'measuredWeightKg', 'deviationG', 'passed',
+          'operator', 'standard', 'testType', 'certificateNumber',
+          'certificateExpiryDate', 'testWeightClass', 'testWeightSerial',
+          'weightChecks', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.scaleId) &&
+        data.scaleName is string && data.scaleName.size() <= 120 &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.referenceWeightKg is number &&
+        data.measuredWeightKg is number &&
+        data.deviationG is number &&
+        data.passed is bool &&
+        data.operator is string && data.operator.size() <= 120 &&
+        isOptionalBoundedString(data, 'standard', 64) &&
+        isOptionalBoundedString(data, 'testType', 80) &&
+        isOptionalBoundedString(data, 'certificateNumber', 80) &&
+        isOptionalBoundedString(data, 'certificateExpiryDate', 32) &&
+        isOptionalBoundedString(data, 'testWeightClass', 32) &&
+        isOptionalBoundedString(data, 'testWeightSerial', 80) &&
+        (!('weightChecks' in data) || isBoundedMapList(data.weightChecks, 20)) &&
+        isOptionalBoundedString(data, 'notes', 400);
+    }
+
+    function isValidWorkstationUser(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'role', 'badgeBarcode',
+          'permissions', 'functionAccess', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'role', 'badgeBarcode',
+          'permissions', 'functionAccess', 'pinHash', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.role in ['Weighing Operator', 'Supervisor', 'QA Officer', 'Administrator'] &&
+        data.badgeBarcode is string && data.badgeBarcode.size() >= 1 && data.badgeBarcode.size() <= 64 &&
+        isBoundedStringList(data.permissions, 40) &&
+        isBoundedStringList(data.functionAccess, 40) &&
+        isOptionalBoundedString(data, 'pinHash', 300);
+    }
+
+    function isValidAuditTrailEntry(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'timestamp', 'category', 'entityRef',
+          'action', 'details', 'operator', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'timestamp', 'category', 'entityRef',
+          'action', 'details', 'operator', 'secondSigner', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.category is string && data.category.size() <= 64 &&
+        data.entityRef is string && data.entityRef.size() <= 120 &&
+        data.action is string && data.action.size() <= 160 &&
+        data.details is string && data.details.size() <= 2000 &&
+        data.operator is string && data.operator.size() <= 120 &&
+        isOptionalBoundedString(data, 'secondSigner', 120);
+    }
+
+    // --- Owner-Isolated Plant Collection Match Blocks ---
+
+    match /plants/{plantId} {
+      allow get: if isVerifiedUser() && isValidId(plantId) &&
+        (
+          (plantId == request.auth.uid && (resource == null || existing().ownerUid == request.auth.uid)) ||
+          (plantId == 'main' && resource != null && existing().ownerUid == request.auth.uid)
+        );
+      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow create: if isOwnPlant(plantId) && isValidId(plantId) &&
+        isValidPlantWorkspace(incoming()) &&
+        incoming().id == plantId &&
+        incoming().ownerUid == request.auth.uid &&
+        validCreateTimestamps(incoming());
+      allow update: if isOwnPlant(plantId) && isValidId(plantId) &&
+        existing().ownerUid == request.auth.uid &&
+        isValidPlantWorkspace(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        validUpdateTimestamps(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'weightUnit', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /materials/{materialId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          isValidRawMaterial(incoming()) &&
+          incoming().id == materialId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidRawMaterial(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().sku == existing().sku &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'defaultUnitCostPerKg', 'reorderPointKg',
+            'allergens', 'storageRequirement', 'defaultTolerancePct',
+            'activeContentPct', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
+            'ghsSafetyText', 'barcode', 'nutritionPer100g', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /lots/{lotId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(lotId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(lotId) &&
+          isValidInventoryLot(incoming()) &&
+          incoming().id == lotId &&
+          existsAfter(/databases/$(database)/documents/plants/$(plantId)/materials/$(incoming().materialId)) &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(lotId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidInventoryLot(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().materialId == existing().materialId &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'qtyAvailableKg', 'qtyReservedKg', 'qaStatus', 'qaVerifiedBy',
+            'qaNotes', 'storageZone', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(lotId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /recipes/{recipeId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(recipeId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) &&
+          isValidRecipe(incoming()) &&
+          incoming().id == recipeId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidRecipe(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          validUpdateTimestamps(incoming()) &&
+          existing().status != 'Archived' &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'revision', 'status', 'confidential', 'category',
+            'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
+            'targetSpecs', 'storageInstructions', 'ingredients', 'processSteps',
+            'ccpSteps', 'updatedAtIso', 'approvedBy', 'submittedForQaAt',
+            'submittedForQaBy', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) &&
+          existing().ownerUid == request.auth.uid;
+
+        match /approvals/{approvalId} {
+          allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) && isValidId(approvalId) &&
+            (resource == null || existing().ownerUid == request.auth.uid);
+          allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) && isValidId(approvalId) &&
+            isValidRecipeApproval(incoming()) &&
+            incoming().id == approvalId &&
+            incoming().recipeId == recipeId &&
+            existsAfter(/databases/$(database)/documents/plants/$(plantId)/recipes/$(recipeId)) &&
+            validCreateTimestamps(incoming());
+          allow update: if false;
+          allow delete: if false;
+        }
+
+        match /revisions/{revisionId} {
+          allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) && isValidId(revisionId) &&
+            (resource == null || existing().ownerUid == request.auth.uid);
+          allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) && isValidId(revisionId) &&
+            isValidRecipeRevision(incoming()) &&
+            incoming().id == revisionId &&
+            incoming().recipeId == recipeId &&
+            existsAfter(/databases/$(database)/documents/plants/$(plantId)/recipes/$(recipeId)) &&
+            validCreateTimestamps(incoming());
+          allow update: if false;
+          allow delete: if false;
+        }
+      }
+
+      match /jobOrders/{jobOrderId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(jobOrderId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) &&
+          isValidJobOrder(incoming()) &&
+          incoming().id == jobOrderId &&
+          existsAfter(/databases/$(database)/documents/plants/$(plantId)/recipes/$(incoming().recipeId)) &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidJobOrder(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().recipeId == existing().recipeId &&
+          validUpdateTimestamps(incoming()) &&
+          !(existing().status in ['Completed', 'Cancelled']) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'completedAt', 'batchIds', 'notes', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) &&
+          existing().ownerUid == request.auth.uid;
+
+        match /eventLogs/{eventId} {
+          allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) && isValidId(eventId) &&
+            (resource == null || existing().ownerUid == request.auth.uid);
+          allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) && isValidId(eventId) &&
+            isValidJobOrderEventLog(incoming()) &&
+            incoming().id == eventId &&
+            incoming().jobOrderId == jobOrderId &&
+            existsAfter(/databases/$(database)/documents/plants/$(plantId)/jobOrders/$(jobOrderId)) &&
+            validCreateTimestamps(incoming());
+          allow update: if false;
+          allow delete: if false;
+        }
+      }
+
+      match /batches/{batchId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          isValidBatchRun(incoming()) &&
+          incoming().id == batchId &&
+          existsAfter(/databases/$(database)/documents/plants/$(plantId)/recipes/$(incoming().recipeId)) &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidBatchRun(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().recipeId == existing().recipeId &&
+          validUpdateTimestamps(incoming()) &&
+          !(existing().status in ['Released', 'Rejected', 'Cancelled']) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'startedAt', 'completedAt', 'targetBatchSizeKg',
+            'actualYieldKg', 'yieldVariancePct', 'expiryDate', 'allocations',
+            'stepRecords', 'ccpLogs', 'preOpSanitationPassed',
+            'allergenCleanVerified', 'paused', 'pausedAt', 'pausedBy',
+            'overdosageRecalculated', 'recalcFactor', 'linearResizeApplied',
+            'checkAndAdjustNotes', 'pickingVerified', 'pickingItems',
+            'collationVerified', 'collationItems', 'collationVessel',
+            'secondSignature', 'qaReleaseBy', 'qaReleaseAt', 'qaReleaseNotes',
+            'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /movements/{movementId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(movementId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(movementId) &&
+          isValidStockMovement(incoming()) &&
+          incoming().id == movementId &&
+          validCreateTimestamps(incoming());
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /scales/{scaleId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(scaleId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(scaleId) &&
+          isValidScaleDevice(incoming()) &&
+          incoming().id == scaleId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(scaleId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidScaleDevice(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'model', 'category', 'minKg', 'maxKg', 'readabilityKg',
+            'testWeightKg', 'toleranceG', 'calibrationStatus', 'lastCalibratedAt',
+            'nextCalibrationDue', 'certificateNumber', 'certificateExpiryDate', 'routineTestPlan',
+            'connectionConfig', 'connectionStatus', 'lastReadingKg',
+            'lastCommunicationAt', 'lastError', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(scaleId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /calibrationLogs/{logId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(logId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(logId) &&
+          isValidScaleCalibrationRecord(incoming()) &&
+          incoming().id == logId &&
+          existsAfter(/databases/$(database)/documents/plants/$(plantId)/scales/$(incoming().scaleId)) &&
+          validCreateTimestamps(incoming());
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /workstationUsers/{wsUserId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(wsUserId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(wsUserId) &&
+          isValidWorkstationUser(incoming()) &&
+          incoming().id == wsUserId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(wsUserId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidWorkstationUser(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'role', 'badgeBarcode', 'permissions', 'functionAccess',
+            'pinHash', 'updatedAt'
+          ]);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(wsUserId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /auditTrail/{auditId} {
+        allow get: if isOwnOrLegacyMainRead(plantId) && isValidId(plantId) && isValidId(auditId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnOrLegacyMainRead(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(auditId) &&
+          isValidAuditTrailEntry(incoming()) &&
+          incoming().id == auditId &&
+          validCreateTimestamps(incoming());
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

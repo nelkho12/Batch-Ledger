@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BarChart3,
   Boxes,
   ClipboardList,
+  Cloud,
   FileCheck2,
   FlaskConical,
   Gauge,
   Globe,
   LayoutDashboard,
   Lock,
+  LogOut,
   Menu,
   Monitor,
   Play,
@@ -24,6 +27,7 @@ import {
   setUnauthorizedHandler,
   type AuthStatusResponse
 } from './api/client';
+import { auth, signInWithGoogle, signOutGoogle } from './firebase';
 import { BatchingView } from './components/BatchingView';
 import { ComplianceView } from './components/ComplianceView';
 import { InventoryView } from './components/InventoryView';
@@ -96,6 +100,11 @@ const PC_HEADER_NAV: WorkspaceTab[] = [
 ];
 
 export default function App() {
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
+
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [activeUser, setActiveUser] = useState<WorkstationUser | null>(null);
@@ -183,6 +192,23 @@ export default function App() {
   );
 
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setFirebaseReady(true);
+      if (!user) {
+        setAuthToken(null);
+        setActiveUser(null);
+        setDb(null);
+        setAuthStatus(null);
+        setAuthChecking(false);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseReady || !firebaseUser) return;
+    setAuthChecking(true);
     setUnauthorizedHandler(() => {
       setAuthToken(null);
       setActiveUser(null);
@@ -191,7 +217,37 @@ export default function App() {
     });
     void loadAuthStatus();
     return () => setUnauthorizedHandler(null);
-  }, [loadAuthStatus]);
+  }, [firebaseReady, firebaseUser, loadAuthStatus]);
+
+  const handleGoogleSignIn = async () => {
+    setGoogleSigningIn(true);
+    setGoogleAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setGoogleAuthError(
+        err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.'
+      );
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    try {
+      if (activeUser) {
+        await api.logout();
+      }
+    } catch {
+      // Ignore logout errors during Google sign-out
+    }
+    setAuthToken(null);
+    setActiveUser(null);
+    setDb(null);
+    setAuthStatus(null);
+    setShowUserAdminModal(false);
+    await signOutGoogle();
+  };
 
   const handleAuthenticated = (
     token: string,
@@ -293,12 +349,57 @@ export default function App() {
     }
   };
 
+  if (!firebaseReady) {
+    return (
+      <div className="min-h-screen bg-[#F4F6FA] text-slate-900 flex items-center justify-center p-6">
+        <div className="w-full max-w-md border border-slate-300 bg-white p-6 space-y-3 shadow-sm">
+          <div className="font-display text-lg font-bold text-[#0047B3]">BatchLedger</div>
+          <div className="text-xs font-mono text-slate-600">Checking cloud session...</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return (
+      <div className="min-h-screen bg-[#F4F6FA] text-slate-900 flex items-center justify-center p-6">
+        <div className="w-full max-w-md border border-slate-300 bg-white shadow-sm divide-y divide-slate-200">
+          <div className="px-6 py-5 bg-[#0047B3] border-b-2 border-[#003380] text-white">
+            <div className="font-mono text-xs text-blue-100">BATCHLEDGER · CLOUD STORAGE</div>
+            <h1 className="mt-1 font-display text-xl font-bold text-white">
+              Connect Plant Workspace
+            </h1>
+            <p className="mt-1 text-xs text-blue-100">
+              Sign in with Google to load your permanent materials, lots, formulations, batches, and audit records.
+            </p>
+          </div>
+          <div className="p-6 space-y-4">
+            {googleAuthError && (
+              <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                {googleAuthError}
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={googleSigningIn}
+              onClick={() => void handleGoogleSignIn()}
+              className="touch-key w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#0047B3] hover:bg-[#003380] rounded disabled:opacity-50"
+            >
+              <Cloud className="w-4 h-4" />
+              <span>{googleSigningIn ? 'Signing in...' : 'Sign in with Google'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-[#F4F6FA] text-slate-900 flex items-center justify-center p-6">
         <div className="w-full max-w-md border border-slate-300 bg-white p-6 space-y-3 shadow-sm">
           <div className="font-display text-lg font-bold text-[#0047B3]">BatchLedger</div>
-          <div className="text-xs font-mono text-slate-600">Initializing terminal access...</div>
+          <div className="text-xs font-mono text-slate-600">Loading plant cloud workspace...</div>
         </div>
       </div>
     );
@@ -310,13 +411,22 @@ export default function App() {
         <div className="min-h-screen bg-[#F4F6FA] text-slate-900 flex items-center justify-center p-6">
           <div className="w-full max-w-md border border-red-300 bg-red-50 p-6 space-y-4 text-sm text-red-800">
             <div>{error || 'Terminal server unreachable.'}</div>
-            <button
-              type="button"
-              onClick={loadAuthStatus}
-              className="touch-key px-4 py-2 text-xs font-semibold bg-red-600 hover:bg-red-700 rounded text-white"
-            >
-              Retry Connection
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={loadAuthStatus}
+                className="touch-key px-4 py-2 text-xs font-semibold bg-red-600 hover:bg-red-700 rounded text-white"
+              >
+                Retry Connection
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignOut()}
+                className="touch-key px-4 py-2 text-xs font-semibold bg-white border border-red-300 hover:bg-red-100 rounded text-red-800"
+              >
+                Switch Google Account
+              </button>
+            </div>
           </div>
         </div>
       );
@@ -328,6 +438,8 @@ export default function App() {
         envAdminConfigured={authStatus.envAdminConfigured}
         users={authStatus.users}
         initialBadge={pendingSwitchBadge}
+        cloudEmail={firebaseUser.email}
+        onCloudSignOut={() => void handleGoogleSignOut()}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -644,12 +756,24 @@ export default function App() {
                   <Lock className="w-3.5 h-3.5 shrink-0" />
                   <span>{t.actions.lockSwitch}</span>
                 </button>
+
+                {!isTouchscreenMode && (
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleSignOut()}
+                    title={`Signed in as ${firebaseUser.email || 'Google user'}`}
+                    className="h-9 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-300 hover:bg-slate-200 rounded whitespace-nowrap shrink-0"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden xl:inline">Sign Out</span>
+                  </button>
+                )}
               </div>
             </section>
           );
         })()}
 
-        {loading ? (
+        {loading && !db ? (
           <div className="space-y-4">
             <div className="h-28 bg-white border border-slate-200 animate-pulse" />
             <div className="h-80 bg-white border border-slate-200 animate-pulse" />

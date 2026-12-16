@@ -19,6 +19,12 @@ import type {
 } from '../src/types.ts';
 import { createSeedDatabase } from './seed.ts';
 import { getPermissionLabels, ROLE_LEVELS, sanitizePermissionKeys } from '../src/utils/permissions.ts';
+import {
+  getActiveUserDb,
+  markCloudDirtyIfActive,
+  readActiveUserDbSnapshot,
+  restoreActiveUserDbSnapshot
+} from './firestoreSync.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'manufacturing-db.json');
@@ -165,6 +171,10 @@ function hasLegacyKettleText(value: unknown): boolean {
 }
 
 export function loadDatabase(): ManufacturingDatabase {
+  const activeDb = getActiveUserDb();
+  if (activeDb) {
+    return activeDb;
+  }
   ensureDataDir();
   if (!fs.existsSync(DB_FILE)) {
     const seed = createSeedDatabase();
@@ -370,17 +380,6 @@ export function loadDatabase(): ManufacturingDatabase {
         changed = true;
       }
     }
-
-    if (
-      parsed.recipes.length <= 2 &&
-      !parsed.recipes.some((r) => r.id === 'rec-bar-022')
-    ) {
-      const pendingSeed = seed.recipes.find((sr) => sr.id === 'rec-bar-022');
-      if (pendingSeed) {
-        parsed.recipes.push(pendingSeed);
-        changed = true;
-      }
-    }
   }
   if (Array.isArray(parsed.jobOrders)) {
     const todayIso = new Date().toISOString().slice(0, 10);
@@ -489,11 +488,40 @@ export function loadDatabase(): ManufacturingDatabase {
   return db;
 }
 
-export function saveDatabase(db: ManufacturingDatabase): void {
+export function readRawDatabaseSnapshot(): string | null {
+  const activeSnap = readActiveUserDbSnapshot();
+  if (activeSnap !== null) return activeSnap;
+  ensureDataDir();
+  if (!fs.existsSync(DB_FILE)) return null;
+  return fs.readFileSync(DB_FILE, 'utf-8');
+}
+
+export function restoreRawDatabaseSnapshot(snapshot: string | null): void {
+  if (restoreActiveUserDbSnapshot(snapshot)) return;
+  ensureDataDir();
+  if (snapshot === null) {
+    if (fs.existsSync(DB_FILE)) fs.unlinkSync(DB_FILE);
+    return;
+  }
+  const tmpFile = `${DB_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, snapshot, 'utf-8');
+  fs.renameSync(tmpFile, DB_FILE);
+}
+
+export function writeDatabaseCache(db: ManufacturingDatabase): void {
   ensureDataDir();
   const tmpFile = `${DB_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
   fs.renameSync(tmpFile, DB_FILE);
+}
+
+export function saveDatabase(db: ManufacturingDatabase): void {
+  if (getActiveUserDb()) {
+    markCloudDirtyIfActive(db);
+    return;
+  }
+  writeDatabaseCache(db);
+  markCloudDirtyIfActive(db);
 }
 
 export function roundKg(value: number): number {

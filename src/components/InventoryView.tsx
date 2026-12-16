@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Download, Plus, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Download, Edit3, Plus, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   Allergen,
@@ -9,6 +9,8 @@ import type {
   MaterialCategory,
   QaStatus,
   RawMaterial,
+  StockMovement,
+  StockMovementType,
   StorageRequirement,
   WorkstationUser
 } from '../types';
@@ -73,6 +75,23 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const [statusFilter, setStatusFilter] = useState<'All' | QaStatus>('All');
   const [search, setSearch] = useState('');
 
+  // Paginated Lots & Stock Movements state
+  const [extraLots, setExtraLots] = useState<InventoryLot[]>([]);
+  const [lotsHasMore, setLotsHasMore] = useState<boolean>(db.pagination?.lots?.hasMore ?? false);
+  const [lotsCursor, setLotsCursor] = useState<string | null>(db.pagination?.lots?.nextCursor ?? null);
+  const [loadingMoreLots, setLoadingMoreLots] = useState(false);
+
+  const [movementTypeFilter, setMovementTypeFilter] = useState<'All' | StockMovementType>('All');
+  const [extraMovements, setExtraMovements] = useState<StockMovement[]>([]);
+  const [movementsHasMore, setMovementsHasMore] = useState<boolean>(
+    db.pagination?.movements?.hasMore ?? false
+  );
+  const [movementsCursor, setMovementsCursor] = useState<string | null>(
+    db.pagination?.movements?.nextCursor ?? null
+  );
+  const [loadingMoreMovements, setLoadingMoreMovements] = useState(false);
+  const [paginationError, setPaginationError] = useState<string | null>(null);
+
   const [showReceiveModal, setShowReceiveModal] = useState(false);
   const [recMaterialId, setRecMaterialId] = useState(db.materials[0]?.id ?? '');
   const [recLotCode, setRecLotCode] = useState('');
@@ -120,9 +139,98 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const [editSyncDrafts, setEditSyncDrafts] = useState(false);
   const [editMatError, setEditMatError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setLotsHasMore(db.pagination?.lots?.hasMore ?? false);
+    setLotsCursor(db.pagination?.lots?.nextCursor ?? null);
+  }, [db.pagination?.lots?.hasMore, db.pagination?.lots?.nextCursor]);
+
+  useEffect(() => {
+    setMovementsHasMore(db.pagination?.movements?.hasMore ?? false);
+    setMovementsCursor(db.pagination?.movements?.nextCursor ?? null);
+  }, [db.pagination?.movements?.hasMore, db.pagination?.movements?.nextCursor]);
+
+  const allLots = useMemo(() => {
+    const map = new Map<string, InventoryLot>();
+    for (const l of db.lots) map.set(l.id, l);
+    for (const l of extraLots) {
+      if (!map.has(l.id)) map.set(l.id, l);
+    }
+    return Array.from(map.values());
+  }, [db.lots, extraLots]);
+
+  const allMovements = useMemo(() => {
+    const map = new Map<string, StockMovement>();
+    for (const m of db.movements) map.set(m.id, m);
+    for (const m of extraMovements) {
+      if (!map.has(m.id)) map.set(m.id, m);
+    }
+    return Array.from(map.values())
+      .filter((m) => (movementTypeFilter === 'All' ? true : m.type === movementTypeFilter))
+      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+  }, [db.movements, extraMovements, movementTypeFilter]);
+
+  const handleLoadMoreLots = async () => {
+    if (!lotsCursor || loadingMoreLots) return;
+    setLoadingMoreLots(true);
+    setPaginationError(null);
+    try {
+      const page = await api.getLotsPage({
+        qaStatus: statusFilter === 'All' ? undefined : statusFilter,
+        limit: 25,
+        cursor: lotsCursor
+      });
+      setExtraLots((prev) => [...prev, ...page.items]);
+      setLotsHasMore(page.hasMore);
+      setLotsCursor(page.nextCursor);
+    } catch (err) {
+      setPaginationError(err instanceof Error ? err.message : 'Failed to load more inventory lots.');
+    } finally {
+      setLoadingMoreLots(false);
+    }
+  };
+
+  const handleMovementFilterChange = async (nextType: 'All' | StockMovementType) => {
+    setMovementTypeFilter(nextType);
+    setPaginationError(null);
+    setLoadingMoreMovements(true);
+    try {
+      const page = await api.getMovementsPage({
+        type: nextType === 'All' ? undefined : nextType,
+        limit: 25
+      });
+      setExtraMovements(page.items);
+      setMovementsHasMore(page.hasMore);
+      setMovementsCursor(page.nextCursor);
+    } catch (err) {
+      setPaginationError(err instanceof Error ? err.message : 'Failed to filter stock movements.');
+    } finally {
+      setLoadingMoreMovements(false);
+    }
+  };
+
+  const handleLoadMoreMovements = async () => {
+    if (!movementsCursor || loadingMoreMovements) return;
+    setLoadingMoreMovements(true);
+    setPaginationError(null);
+    try {
+      const page = await api.getMovementsPage({
+        type: movementTypeFilter === 'All' ? undefined : movementTypeFilter,
+        limit: 25,
+        cursor: movementsCursor
+      });
+      setExtraMovements((prev) => [...prev, ...page.items]);
+      setMovementsHasMore(page.hasMore);
+      setMovementsCursor(page.nextCursor);
+    } catch (err) {
+      setPaginationError(err instanceof Error ? err.message : 'Failed to load more stock movements.');
+    } finally {
+      setLoadingMoreMovements(false);
+    }
+  };
+
   const filteredLots = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return db.lots
+    return allLots
       .filter((l) => (statusFilter === 'All' ? true : l.qaStatus === statusFilter))
       .filter((l) => {
         if (!q) return true;
@@ -136,7 +244,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         );
       })
       .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
-  }, [db.lots, db.materials, statusFilter, search]);
+  }, [allLots, db.materials, statusFilter, search]);
 
   const filteredMaterials = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -294,12 +402,13 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         }
       });
       await onRefresh();
+      setSubTab('materials');
       setShowSkuModal(false);
       setSkuName('');
       setSkuTolerance('0.50');
       setSkuAllergens([]);
     } catch (err) {
-      setSkuError(err instanceof Error ? err.message : 'Failed to create raw material SKU.');
+      setSkuError(err instanceof Error ? err.message : 'Failed to create raw material.');
     } finally {
       setSaving(false);
     }
@@ -311,7 +420,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
       `batchledger-lots-${new Date().toISOString().slice(0, 10)}.csv`,
       [
         'Lot Code',
-        'SKU',
+        'Material Code',
         'Material Name',
         'Supplier',
         'COA Reference',
@@ -344,13 +453,13 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   return (
     <div className="space-y-6">
       {/* Touch Toolbar */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border border-slate-300 bg-white p-4">
+      <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-3 border border-slate-300 bg-white p-4">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit max-w-full overflow-x-auto shrink-0">
             {(
               [
                 ['lots', 'Active Lots (FEFO)'],
-                ['materials', 'Raw Material SKUs'],
+                ['materials', 'Raw Materials'],
                 ['ledger', 'Mass-Balance Ledger']
               ] as const
             ).map(([key, label]) => (
@@ -358,7 +467,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 key={key}
                 type="button"
                 onClick={() => setSubTab(key)}
-                className={`touch-key px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                className={`touch-key inline-flex items-center justify-center px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
                   subTab === key ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
                 }`}
               >
@@ -368,17 +477,35 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           </div>
 
           {subTab === 'lots' && (
-            <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit shrink-0">
               {(['All', 'Released', 'Quarantine', 'Hold'] as const).map((st) => (
                 <button
                   key={st}
                   type="button"
                   onClick={() => setStatusFilter(st)}
-                  className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                  className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
                     statusFilter === st ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
                   }`}
                 >
                   {st}
+                </button>
+              ))}
+            </div>
+          )}
+          {subTab === 'ledger' && (
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit shrink-0">
+              {(['All', 'Receive', 'Batch Consume', 'QA Adjustment', 'Scrap / Waste'] as const).map((tp) => (
+                <button
+                  key={tp}
+                  type="button"
+                  onClick={() => void handleMovementFilterChange(tp)}
+                  className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
+                    movementTypeFilter === tp
+                      ? 'bg-[#0047B3] text-white'
+                      : 'text-slate-700 hover:bg-slate-200/70'
+                  }`}
+                >
+                  {tp}
                 </button>
               ))}
             </div>
@@ -391,7 +518,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search lot, COA, SKU, supplier..."
+              placeholder="Search lot, COA, material, supplier..."
               className="touch-key w-56 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
             />
           )}
@@ -414,7 +541,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>New SKU</span>
+              <span>New Material</span>
             </button>
           )}
           {canReceiveLot && (
@@ -429,6 +556,12 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           )}
         </div>
       </div>
+
+      {paginationError && (
+        <div className="p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+          {paginationError}
+        </div>
+      )}
 
       {/* Lots Table */}
       {subTab === 'lots' && (
@@ -524,6 +657,18 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               )}
             </tbody>
           </table>
+          {lotsHasMore && (
+            <div className="p-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMoreLots}
+                onClick={() => void handleLoadMoreLots()}
+                className="touch-key px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+              >
+                {loadingMoreLots ? 'Loading Lots...' : 'Load More Inventory Lots'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -533,7 +678,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
-                <th className="py-3 px-4">SKU &amp; Ingredient</th>
+                <th className="py-3 px-4">Material Code &amp; Ingredient</th>
                 <th className="py-3 px-4">Category &amp; Storage</th>
                 <th className="py-3 px-4">Allergens &amp; GHS</th>
                 <th className="py-3 px-4 text-right">Default Tol</th>
@@ -609,8 +754,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                             onClick={() => openEditMaterialModal(mat)}
                             className="touch-key inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded whitespace-nowrap"
                           >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                            <span>Set Tol</span>
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
                           </button>
                         )}
                         {canReceiveLot ? (
@@ -629,6 +774,13 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   </tr>
                 );
               })}
+              {filteredMaterials.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600">
+                    No raw materials match your current filter.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </section>
@@ -650,7 +802,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-xs">
-              {db.movements.map((m) => (
+              {allMovements.map((m) => (
                 <tr key={m.id} className="hover:bg-blue-50/40">
                   <td className="py-3 px-4 font-mono tabular-nums text-slate-500 whitespace-nowrap">
                     {m.timestamp.slice(0, 19).replace('T', ' ')}
@@ -678,8 +830,27 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   </td>
                 </tr>
               ))}
+              {allMovements.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-xs text-slate-500">
+                    {loadingMoreMovements ? 'Loading movements...' : 'No stock movements match this filter.'}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
+          {movementsHasMore && (
+            <div className="p-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMoreMovements}
+                onClick={() => void handleLoadMoreMovements()}
+                className="touch-key px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+              >
+                {loadingMoreMovements ? 'Loading Movements...' : 'Load Older Stock Movements'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -704,7 +875,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 </div>
               )}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Raw Material SKU</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Raw Material</label>
                 <select
                   value={recMaterialId}
                   onChange={(e) => setRecMaterialId(e.target.value)}
@@ -963,7 +1134,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-lg w-full">
             <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
-              <h2 className="text-base font-display font-semibold text-white">Register Raw Material SKU</h2>
+              <h2 className="text-base font-display font-semibold text-white">Register Raw Material</h2>
               <button
                 type="button"
                 onClick={() => setShowSkuModal(false)}
@@ -980,7 +1151,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               )}
               <div className="grid grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">SKU Code</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Material Code</label>
                   <input
                     required
                     value={skuCode}
@@ -1081,7 +1252,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   })}
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Default Tolerance (±%)
@@ -1094,7 +1265,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     max="25"
                     value={skuTolerance}
                     onChange={(e) => setSkuTolerance(e.target.value)}
-                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
                   />
                 </div>
                 <div>
@@ -1108,7 +1279,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     max="100"
                     value={skuActivePct}
                     onChange={(e) => setSkuActivePct(e.target.value)}
-                    className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
                   />
                 </div>
                 <div>
@@ -1118,7 +1289,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   <select
                     value={skuGhs}
                     onChange={(e) => setSkuGhs(e.target.value as GhsHazard)}
-                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
                   >
                     <option value="None">None (Standard Food Grade)</option>
                     <option value="Irritant">Irritant (Dust / Acid)</option>
@@ -1141,7 +1312,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   disabled={saving}
                   className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
                 >
-                  {saving ? 'Creating...' : 'Create Material SKU'}
+                  {saving ? 'Creating...' : 'Create Material'}
                 </button>
               </div>
             </form>
@@ -1156,7 +1327,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
             <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
               <div>
                 <h2 className="text-base font-display font-semibold text-white">
-                  Set Raw Material Tolerance &amp; Specs
+                  Edit Raw Material
                 </h2>
                 <p className="text-xs font-mono text-blue-100 mt-0.5">
                   {editingMat.sku} · {editingMat.category}
@@ -1310,7 +1481,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   disabled={saving}
                   className="touch-key px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-50"
                 >
-                  {saving ? 'Saving...' : 'Save Material Tolerance'}
+                  {saving ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>

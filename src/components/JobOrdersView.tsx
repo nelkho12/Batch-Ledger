@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, Download, Play, Plus, Printer } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  JobOrder,
   JobOrderPriority,
   JobOrderStatus,
   ManufacturingDatabase,
+  ProductionEventLog,
   WorkstationUser
 } from '../types';
 import {
@@ -43,6 +45,18 @@ export function JobOrdersView({
   const [actionError, setActionError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Paginated Job Orders + lazy-loaded eventLogs subcollection state
+  const [extraJobOrders, setExtraJobOrders] = useState<JobOrder[]>([]);
+  const [joHasMore, setJoHasMore] = useState<boolean>(db.pagination?.jobOrders?.hasMore ?? false);
+  const [joCursor, setJoCursor] = useState<string | null>(
+    db.pagination?.jobOrders?.nextCursor ?? null
+  );
+  const [loadingMoreJo, setLoadingMoreJo] = useState(false);
+  const [eventsByJo, setEventsByJo] = useState<
+    Record<string, { items: ProductionEventLog[]; hasMore: boolean; nextCursor: string | null }>
+  >({});
+  const [loadingEvents, setLoadingEvents] = useState(false);
+
   const [showCreateModal, setShowCreateModal] = useState(false);
   const firstApprovedRecipe = db.recipes.find((r) => r.status === 'Approved') ?? db.recipes[0];
   const [joRecipeId, setJoRecipeId] = useState(firstApprovedRecipe?.id ?? '');
@@ -75,13 +89,115 @@ export function JobOrdersView({
     }
   }, [initialSelectedId]);
 
+  useEffect(() => {
+    setJoHasMore(db.pagination?.jobOrders?.hasMore ?? false);
+    setJoCursor(db.pagination?.jobOrders?.nextCursor ?? null);
+  }, [db.pagination?.jobOrders?.hasMore, db.pagination?.jobOrders?.nextCursor]);
+
+  const allJobOrders = useMemo(() => {
+    const map = new Map<string, JobOrder>();
+    for (const jo of db.jobOrders) map.set(jo.id, jo);
+    for (const jo of extraJobOrders) {
+      if (!map.has(jo.id)) map.set(jo.id, jo);
+    }
+    return Array.from(map.values());
+  }, [db.jobOrders, extraJobOrders]);
+
   const filteredJobOrders = useMemo(() => {
-    if (statusFilter === 'All') return db.jobOrders;
-    return db.jobOrders.filter((jo) => jo.status === statusFilter);
-  }, [db.jobOrders, statusFilter]);
+    if (statusFilter === 'All') return allJobOrders;
+    return allJobOrders.filter((jo) => jo.status === statusFilter);
+  }, [allJobOrders, statusFilter]);
 
   const selectedJo =
-    db.jobOrders.find((jo) => jo.id === selectedId) ?? filteredJobOrders[0] ?? db.jobOrders[0];
+    allJobOrders.find((jo) => jo.id === selectedId) ?? filteredJobOrders[0] ?? allJobOrders[0];
+
+  useEffect(() => {
+    if (!selectedJo?.id) return;
+    let cancelled = false;
+    setLoadingEvents(true);
+    api
+      .getJobOrderEvents(selectedJo.id, { limit: 25 })
+      .then((res) => {
+        if (cancelled) return;
+        setEventsByJo((prev) => ({
+          ...prev,
+          [selectedJo.id]: {
+            items: res.items,
+            hasMore: res.hasMore,
+            nextCursor: res.nextCursor
+          }
+        }));
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingEvents(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedJo?.id]);
+
+  const selectedJoEvents = useMemo(() => {
+    if (!selectedJo) return [];
+    const fetched = eventsByJo[selectedJo.id]?.items ?? [];
+    const map = new Map<string, ProductionEventLog>();
+    for (const evt of selectedJo.eventLogs ?? []) map.set(evt.id, evt);
+    for (const evt of fetched) {
+      if (!map.has(evt.id)) map.set(evt.id, evt);
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [selectedJo, eventsByJo]);
+
+  const selectedJoEventsMeta = selectedJo ? eventsByJo[selectedJo.id] : undefined;
+
+  const handleLoadMoreJobOrders = async () => {
+    if (!joCursor || loadingMoreJo) return;
+    setLoadingMoreJo(true);
+    try {
+      const page = await api.getJobOrdersPage({
+        status: statusFilter === 'All' ? undefined : statusFilter,
+        limit: 25,
+        cursor: joCursor
+      });
+      setExtraJobOrders((prev) => [...prev, ...page.items]);
+      setJoHasMore(page.hasMore);
+      setJoCursor(page.nextCursor);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to load more job orders.');
+    } finally {
+      setLoadingMoreJo(false);
+    }
+  };
+
+  const handleLoadMoreEvents = async () => {
+    if (!selectedJo || !selectedJoEventsMeta?.nextCursor || loadingEvents) return;
+    setLoadingEvents(true);
+    try {
+      const page = await api.getJobOrderEvents(selectedJo.id, {
+        limit: 25,
+        cursor: selectedJoEventsMeta.nextCursor
+      });
+      setEventsByJo((prev) => {
+        const cur = prev[selectedJo.id]?.items ?? [];
+        const existingIds = new Set(cur.map((e) => e.id));
+        const merged = [...cur, ...page.items.filter((e) => !existingIds.has(e.id))];
+        return {
+          ...prev,
+          [selectedJo.id]: {
+            items: merged,
+            hasMore: page.hasMore,
+            nextCursor: page.nextCursor
+          }
+        };
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to load more events.');
+    } finally {
+      setLoadingEvents(false);
+    }
+  };
 
   const linkedBatches = useMemo(() => {
     if (!selectedJo) return [];
@@ -226,7 +342,7 @@ export function JobOrdersView({
     downloadCsv(
       `${selectedJo.jobNumber}-batching-records.csv`,
       ['Timestamp', 'Job Order', 'Batch #', 'Phase', 'Action', 'Details', 'Operator', 'Status'],
-      selectedJo.eventLogs.map((evt) => [
+      selectedJoEvents.map((evt) => [
         evt.timestamp,
         selectedJo.jobNumber,
         evt.batchNumber,
@@ -247,7 +363,7 @@ export function JobOrdersView({
           <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-100">
             <div>
               <h2 className="text-sm font-display font-semibold text-slate-900">Production Job Orders</h2>
-              <p className="text-xs text-slate-600">{db.jobOrders.length} work orders</p>
+              <p className="text-xs text-slate-600">{allJobOrders.length} work orders loaded</p>
             </div>
             {canDispatch && (
               <button
@@ -329,6 +445,18 @@ export function JobOrdersView({
               </li>
             )}
           </ul>
+          {joHasMore && (
+            <div className="p-3 border-t border-slate-200 bg-slate-50 text-center">
+              <button
+                type="button"
+                disabled={loadingMoreJo}
+                onClick={() => void handleLoadMoreJobOrders()}
+                className="touch-key w-full px-3 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+              >
+                {loadingMoreJo ? 'Loading...' : 'Load More Job Orders'}
+              </button>
+            </div>
+          )}
         </aside>
 
         {/* Right Job Order Detail */}
@@ -567,7 +695,7 @@ export function JobOrdersView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {selectedJo.eventLogs.map((evt) => (
+                    {selectedJoEvents.map((evt) => (
                       <tr key={evt.id} className="hover:bg-blue-50/40">
                         <td className="py-3 px-4 font-mono tabular-nums text-slate-500 whitespace-nowrap">
                           {evt.timestamp.slice(0, 19).replace('T', ' ')}
@@ -588,9 +716,28 @@ export function JobOrdersView({
                         </td>
                       </tr>
                     ))}
+                    {selectedJoEvents.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-6 px-4 text-center text-xs text-slate-500">
+                          {loadingEvents ? 'Loading production events...' : 'No production events logged yet.'}
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
+              {selectedJoEventsMeta?.hasMore && (
+                <div className="no-print flex justify-center pt-1">
+                  <button
+                    type="button"
+                    disabled={loadingEvents}
+                    onClick={() => void handleLoadMoreEvents()}
+                    className="touch-key px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+                  >
+                    {loadingEvents ? 'Loading...' : 'Load Older Production Events'}
+                  </button>
+                </div>
+              )}
             </div>
           </section>
         ) : (

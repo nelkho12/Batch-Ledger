@@ -1,4 +1,5 @@
 import type {
+  AuditTrailEntry,
   BatchRun,
   InventoryLot,
   JobOrder,
@@ -6,9 +7,12 @@ import type {
   JobOrderStatus,
   ManufacturingDatabase,
   PermissionKey,
+  ProductionEventLog,
   QaStatus,
   RawMaterial,
   Recipe,
+  RecipeApprovalHistoryEntry,
+  RecipeRevisionSnapshot,
   ScaleCalibrationRecord,
   ScaleConnectionConfig,
   ScaleDevice,
@@ -18,11 +22,14 @@ import type {
   ScaleTestType,
   ScaleVerificationStandard,
   StepRecordStatus,
+  StockMovement,
   SystemSettings,
   UserGroupRole,
   WeightDisplayUnit,
   WorkstationUser
 } from '../types';
+
+import { getFirebaseIdToken } from '../firebase';
 
 // Session token lives strictly in JS memory (never localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
@@ -41,18 +48,35 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options?.headers as Record<string, string> | undefined)
+  const buildHeaders = async (forceRefresh = false): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(options?.headers as Record<string, string> | undefined)
+    };
+    if (inMemoryToken) {
+      headers.Authorization = `Bearer ${inMemoryToken}`;
+    }
+    const firebaseToken = await getFirebaseIdToken(forceRefresh);
+    if (firebaseToken) {
+      headers['X-Firebase-Token'] = firebaseToken;
+    }
+    return headers;
   };
-  if (inMemoryToken) {
-    headers.Authorization = `Bearer ${inMemoryToken}`;
-  }
 
-  const response = await fetch(url, {
+  let response = await fetch(url, {
     ...options,
-    headers
+    headers: await buildHeaders(false)
   });
+
+  if (response.status === 401) {
+    const refreshed = await getFirebaseIdToken(true);
+    if (refreshed) {
+      response = await fetch(url, {
+        ...options,
+        headers: await buildHeaders(true)
+      });
+    }
+  }
 
   if (response.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/setup')) {
     unauthorizedHandler?.();
@@ -74,6 +98,28 @@ export interface AuthStatusResponse {
 export interface AuthSessionResponse {
   token: string;
   user: WorkstationUser;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface RecipeHistoryResponse {
+  approvals: RecipeApprovalHistoryEntry[];
+  revisions: RecipeRevisionSnapshot[];
+}
+
+function buildQuery(params: Record<string, string | number | null | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      qs.set(k, String(v));
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : '';
 }
 
 export const api = {
@@ -125,6 +171,97 @@ export const api = {
 
   getState: () => requestJson<ManufacturingDatabase>('/api/state'),
 
+  getLotsPage: (params?: {
+    qaStatus?: string;
+    materialId?: string;
+    limit?: number;
+    cursor?: string | null;
+  }) =>
+    requestJson<PaginatedResponse<InventoryLot>>(
+      `/api/lots${buildQuery({
+        qaStatus: params?.qaStatus,
+        materialId: params?.materialId,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getJobOrdersPage: (params?: { status?: string; limit?: number; cursor?: string | null }) =>
+    requestJson<PaginatedResponse<JobOrder>>(
+      `/api/job-orders${buildQuery({
+        status: params?.status,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getJobOrderEvents: (jobOrderId: string, params?: { limit?: number; cursor?: string | null }) =>
+    requestJson<PaginatedResponse<ProductionEventLog>>(
+      `/api/job-orders/${jobOrderId}/events${buildQuery({
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getRecipeHistory: (recipeId: string, params?: { limit?: number }) =>
+    requestJson<RecipeHistoryResponse>(
+      `/api/recipes/${recipeId}/history${buildQuery({ limit: params?.limit })}`
+    ),
+
+  getBatchesPage: (params?: {
+    status?: string;
+    jobOrderId?: string;
+    limit?: number;
+    cursor?: string | null;
+  }) =>
+    requestJson<PaginatedResponse<BatchRun>>(
+      `/api/batches${buildQuery({
+        status: params?.status,
+        jobOrderId: params?.jobOrderId,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getMovementsPage: (params?: {
+    type?: string;
+    materialId?: string;
+    limit?: number;
+    cursor?: string | null;
+  }) =>
+    requestJson<PaginatedResponse<StockMovement>>(
+      `/api/movements${buildQuery({
+        type: params?.type,
+        materialId: params?.materialId,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getCalibrationLogsPage: (params?: { scaleId?: string; limit?: number; cursor?: string | null }) =>
+    requestJson<PaginatedResponse<ScaleCalibrationRecord>>(
+      `/api/calibration-logs${buildQuery({
+        scaleId: params?.scaleId,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
+  getAuditTrailPage: (params?: {
+    category?: string;
+    operator?: string;
+    limit?: number;
+    cursor?: string | null;
+  }) =>
+    requestJson<PaginatedResponse<AuditTrailEntry>>(
+      `/api/audit-trail${buildQuery({
+        category: params?.category,
+        operator: params?.operator,
+        limit: params?.limit,
+        cursor: params?.cursor
+      })}`
+    ),
+
   updateSystemSettings: (data: { weightUnit: WeightDisplayUnit }) =>
     requestJson<SystemSettings>('/api/system-settings', {
       method: 'PATCH',
@@ -135,6 +272,10 @@ export const api = {
     const headers: Record<string, string> = {};
     if (inMemoryToken) {
       headers.Authorization = `Bearer ${inMemoryToken}`;
+    }
+    const firebaseToken = await getFirebaseIdToken();
+    if (firebaseToken) {
+      headers['X-Firebase-Token'] = firebaseToken;
     }
     const res = await fetch('/api/export/xml', { headers });
     if (!res.ok) {

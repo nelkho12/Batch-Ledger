@@ -282,7 +282,7 @@ export function ProductionReportView({
 
             <label className="block">
               <span className="block text-[11px] font-semibold text-slate-600 mb-1">
-                Search Batch, Lot, or SKU
+                Search Batch, Lot, or Material
               </span>
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -290,7 +290,7 @@ export function ProductionReportView({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Batch #, FG lot, RM SKU..."
+                  placeholder="Batch #, FG lot, RM material..."
                   className="w-full pl-8 pr-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
                 />
               </div>
@@ -318,7 +318,7 @@ export function ProductionReportView({
             {formatKg(summary.totalRawConsumedKg, 2, weightUnit)}
           </div>
           <div className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
-            {rawMaterials.length} SKUs · Dosing var:{' '}
+            {rawMaterials.length} materials · Dosing var:{' '}
             <span
               className={
                 summary.totalDosingVarianceKg > 0.05
@@ -484,7 +484,7 @@ export function ProductionReportView({
                     Finished Products Output &amp; Yield Wastage
                   </h3>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Aggregated by formulation SKU · Compares weighed input mass against finished goods output and process loss
+                    Aggregated by formulation · Compares weighed input mass against finished goods output and process loss
                   </p>
                 </div>
                 <div className="text-xs font-mono tabular-nums text-slate-600">
@@ -625,7 +625,7 @@ export function ProductionReportView({
                   </p>
                 </div>
                 <div className="text-xs font-mono tabular-nums text-slate-600">
-                  {rawMaterials.length} raw material SKUs
+                  {rawMaterials.length} raw materials
                 </div>
               </div>
 
@@ -638,7 +638,7 @@ export function ProductionReportView({
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 text-xs font-semibold text-slate-600 bg-slate-50">
-                        <th className="py-3 px-4">Raw Material SKU</th>
+                        <th className="py-3 px-4">Raw Material</th>
                         <th className="py-3 px-4">Category</th>
                         <th className="py-3 px-4 text-right">Target Alloc.</th>
                         <th className="py-3 px-4 text-right">Weighed Consumed</th>
@@ -667,7 +667,7 @@ export function ProductionReportView({
                                 {isMasked ? 'Confidential Ingredient' : rm.materialName}
                               </div>
                               <div className="text-xs text-slate-500 font-mono mt-0.5">
-                                {isMasked ? 'MASKED-SKU' : rm.sku} · {rm.batchCount}{' '}
+                                {isMasked ? 'MASKED-MAT' : rm.sku} · {rm.batchCount}{' '}
                                 {rm.batchCount === 1 ? 'batch' : 'batches'}
                               </div>
                             </td>
@@ -719,7 +719,7 @@ export function ProductionReportView({
                     <tfoot>
                       <tr className="border-t-2 border-slate-300 bg-slate-50 text-xs font-semibold text-slate-900 font-mono tabular-nums">
                         <td className="py-3 px-4 font-sans">Raw Materials Total</td>
-                        <td className="py-3 px-4 font-sans text-slate-500">{rawMaterials.length} SKUs</td>
+                        <td className="py-3 px-4 font-sans text-slate-500">{rawMaterials.length} materials</td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           {formatWeight(
                             rawMaterials.reduce((s, r) => s + r.allocatedTargetKg, 0),

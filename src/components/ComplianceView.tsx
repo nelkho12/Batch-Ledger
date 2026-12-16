@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Download, Printer, Search, Upload } from 'lucide-react';
 import { api } from '../api/client';
-import type { Allergen, AuditCategory, ManufacturingDatabase, WorkstationUser } from '../types';
+import type {
+  Allergen,
+  AuditCategory,
+  AuditTrailEntry,
+  BatchRun,
+  ManufacturingDatabase,
+  WorkstationUser
+} from '../types';
 import {
   computeRecipeMetrics,
   downloadCsv,
@@ -67,6 +74,26 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
   const [importing, setImporting] = useState(false);
   const [xmlExportError, setXmlExportError] = useState<string | null>(null);
 
+  // Paginated Audit Trail & Batches state
+  const [extraAuditEntries, setExtraAuditEntries] = useState<AuditTrailEntry[]>([]);
+  const [auditHasMore, setAuditHasMore] = useState<boolean>(
+    db.pagination?.auditTrail?.hasMore ?? false
+  );
+  const [auditCursor, setAuditCursor] = useState<string | null>(
+    db.pagination?.auditTrail?.nextCursor ?? null
+  );
+  const [loadingAudit, setLoadingAudit] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
+  const [extraBatches, setExtraBatches] = useState<BatchRun[]>([]);
+  const [batchesHasMore, setBatchesHasMore] = useState<boolean>(
+    db.pagination?.batches?.hasMore ?? false
+  );
+  const [batchesCursor, setBatchesCursor] = useState<string | null>(
+    db.pagination?.batches?.nextCursor ?? null
+  );
+  const [loadingBatches, setLoadingBatches] = useState(false);
+
   const handleDownloadXml = async () => {
     setXmlExportError(null);
     try {
@@ -83,7 +110,26 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
     }
   }, [initialBatchId]);
 
-  const selectedBatch = db.batches.find((b) => b.id === selectedBatchId) ?? db.batches[0];
+  useEffect(() => {
+    setAuditHasMore(db.pagination?.auditTrail?.hasMore ?? false);
+    setAuditCursor(db.pagination?.auditTrail?.nextCursor ?? null);
+  }, [db.pagination?.auditTrail?.hasMore, db.pagination?.auditTrail?.nextCursor]);
+
+  useEffect(() => {
+    setBatchesHasMore(db.pagination?.batches?.hasMore ?? false);
+    setBatchesCursor(db.pagination?.batches?.nextCursor ?? null);
+  }, [db.pagination?.batches?.hasMore, db.pagination?.batches?.nextCursor]);
+
+  const allBatches = useMemo(() => {
+    const map = new Map<string, BatchRun>();
+    for (const b of db.batches) map.set(b.id, b);
+    for (const b of extraBatches) {
+      if (!map.has(b.id)) map.set(b.id, b);
+    }
+    return Array.from(map.values());
+  }, [db.batches, extraBatches]);
+
+  const selectedBatch = allBatches.find((b) => b.id === selectedBatchId) ?? allBatches[0];
   const selectedRecipe = db.recipes.find((r) => r.id === selectedBatch?.recipeId);
 
   const selectedLot = db.lots.find((l) => l.lotCode === traceLotCode) ?? db.lots[0];
@@ -127,17 +173,88 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
     return results;
   }, [db.batches, selectedLot]);
 
+  const allAuditEntries = useMemo(() => {
+    const map = new Map<string, AuditTrailEntry>();
+    for (const entry of db.auditTrail ?? []) map.set(entry.id, entry);
+    for (const entry of extraAuditEntries) {
+      if (!map.has(entry.id)) map.set(entry.id, entry);
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [db.auditTrail, extraAuditEntries]);
+
+  const handleAuditQueryFilter = async (
+    nextCategory: 'All' | AuditCategory,
+    nextOperator: string
+  ) => {
+    setAuditFilter(nextCategory);
+    setAuditOperator(nextOperator);
+    setLoadingAudit(true);
+    setAuditError(null);
+    try {
+      const page = await api.getAuditTrailPage({
+        category: nextCategory === 'All' ? undefined : nextCategory,
+        operator: nextOperator === 'All' ? undefined : nextOperator,
+        limit: 25
+      });
+      setExtraAuditEntries(page.items);
+      setAuditHasMore(page.hasMore);
+      setAuditCursor(page.nextCursor);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Failed to load audit entries.');
+    } finally {
+      setLoadingAudit(false);
+    }
+  };
+
+  const handleLoadMoreAudit = async () => {
+    if (!auditCursor || loadingAudit) return;
+    setLoadingAudit(true);
+    setAuditError(null);
+    try {
+      const page = await api.getAuditTrailPage({
+        category: auditFilter === 'All' ? undefined : auditFilter,
+        operator: auditOperator === 'All' ? undefined : auditOperator,
+        limit: 25,
+        cursor: auditCursor
+      });
+      setExtraAuditEntries((prev) => [...prev, ...page.items]);
+      setAuditHasMore(page.hasMore);
+      setAuditCursor(page.nextCursor);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Failed to load older audit entries.');
+    } finally {
+      setLoadingAudit(false);
+    }
+  };
+
+  const handleLoadOlderBatches = async () => {
+    if (!batchesCursor || loadingBatches) return;
+    setLoadingBatches(true);
+    try {
+      const page = await api.getBatchesPage({ limit: 25, cursor: batchesCursor });
+      setExtraBatches((prev) => [...prev, ...page.items]);
+      setBatchesHasMore(page.hasMore);
+      setBatchesCursor(page.nextCursor);
+    } catch {
+      // ignore transient error
+    } finally {
+      setLoadingBatches(false);
+    }
+  };
+
   const auditOperators = useMemo(() => {
     const set = new Set<string>();
-    for (const entry of db.auditTrail ?? []) {
+    for (const entry of allAuditEntries) {
       if (entry.operator) set.add(entry.operator);
     }
     return Array.from(set).sort();
-  }, [db.auditTrail]);
+  }, [allAuditEntries]);
 
   const filteredAuditEntries = useMemo(() => {
     const q = auditSearch.trim().toLowerCase();
-    return (db.auditTrail ?? []).filter((entry) => {
+    return allAuditEntries.filter((entry) => {
       if (auditFilter !== 'All' && entry.category !== auditFilter) return false;
       if (auditOperator !== 'All' && entry.operator !== auditOperator) return false;
       if (auditDate && !entry.timestamp.startsWith(auditDate)) return false;
@@ -150,7 +267,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
         (entry.secondSigner?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [db.auditTrail, auditFilter, auditOperator, auditDate, auditSearch]);
+  }, [allAuditEntries, auditFilter, auditOperator, auditDate, auditSearch]);
 
   const filteredTraceLots = useMemo(() => {
     const q = traceSearch.trim().toLowerCase();
@@ -193,7 +310,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
         'FG Lot',
         'Formula Code',
         'Revision',
-        'SKU',
+        'Material Code',
         'Ingredient',
         'Supplier Lot',
         'Supplier COA',
@@ -241,12 +358,22 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
               onChange={(e) => setSelectedBatchId(e.target.value)}
               className="touch-key px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900"
             >
-              {db.batches.map((b) => (
+              {allBatches.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.batchNumber} · {b.finishedLotCode} ({b.status})
                 </option>
               ))}
             </select>
+            {batchesHasMore && (
+              <button
+                type="button"
+                disabled={loadingBatches}
+                onClick={() => void handleLoadOlderBatches()}
+                className="touch-key px-3 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded whitespace-nowrap disabled:opacity-50"
+              >
+                {loadingBatches ? 'Loading...' : 'Load Older Batches'}
+              </button>
+            )}
             {canExportCompliance && (
               <button
                 type="button"
@@ -355,7 +482,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
             <table className="w-full text-left border-collapse border border-slate-200 text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <th className="py-2 px-3">SKU</th>
+                  <th className="py-2 px-3">Material Code</th>
                   <th className="py-2 px-3">Ingredient</th>
                   <th className="py-2 px-3">Raw Lot Code</th>
                   <th className="py-2 px-3">Supplier COA #</th>
@@ -828,7 +955,9 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
               </div>
               <select
                 value={auditFilter}
-                onChange={(e) => setAuditFilter(e.target.value as 'All' | AuditCategory)}
+                onChange={(e) =>
+                  void handleAuditQueryFilter(e.target.value as 'All' | AuditCategory, auditOperator)
+                }
                 className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
               >
                 <option value="All">All Categories</option>
@@ -845,7 +974,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
               </select>
               <select
                 value={auditOperator}
-                onChange={(e) => setAuditOperator(e.target.value)}
+                onChange={(e) => void handleAuditQueryFilter(auditFilter, e.target.value)}
                 className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
               >
                 <option value="All">All Operators</option>
@@ -863,6 +992,11 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                 aria-label="Filter audit trail by date"
               />
             </div>
+            {auditError && (
+              <div className="p-2.5 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                {auditError}
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto">
@@ -904,13 +1038,27 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                 {filteredAuditEntries.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-slate-500">
-                      No audit trail entries match the active filters.
+                      {loadingAudit
+                        ? 'Loading audit trail entries...'
+                        : 'No audit trail entries match the active filters.'}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+          {auditHasMore && (
+            <div className="p-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingAudit}
+                onClick={() => void handleLoadMoreAudit()}
+                className="touch-key px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+              >
+                {loadingAudit ? 'Loading...' : 'Load Older Audit Trail Entries'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -947,7 +1095,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                     onClick={() =>
                       downloadCsv(
                         `batchledger-consumption-${new Date().toISOString().slice(0, 10)}.csv`,
-                        ['Batch #', 'Job Order', 'Recipe', 'SKU', 'Material', 'Lot Code', `Target ${weightUnit}`, `Actual ${weightUnit}`, 'Status'],
+                        ['Batch #', 'Job Order', 'Recipe', 'Material Code', 'Material', 'Lot Code', `Target ${weightUnit}`, `Actual ${weightUnit}`, 'Status'],
                         db.batches.flatMap((b) =>
                           b.allocations.flatMap((a) =>
                             a.lotsUsed.map((l) => [
@@ -1004,7 +1152,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                   Import ERP / MES Master Data or Job Orders
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Paste structured JSON records from SAP / Dynamics / ERP to ingest job orders or material SKUs
+                  Paste structured JSON records from SAP / Dynamics / ERP to ingest job orders or raw materials
                 </p>
               </div>
               <select
@@ -1045,7 +1193,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                 className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
               >
                 <option value="jobOrders">Job Orders (JSON)</option>
-                <option value="materials">Raw Material SKUs (JSON)</option>
+                <option value="materials">Raw Materials (JSON)</option>
               </select>
             </div>
 

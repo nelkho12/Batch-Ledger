@@ -594,6 +594,11 @@ export interface SystemSettings {
   updatedAt?: string;
 }
 
+export interface PaginationMeta {
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
 export interface ManufacturingDatabase {
   materials: RawMaterial[];
   lots: InventoryLot[];
@@ -607,4 +612,12 @@ export interface ManufacturingDatabase {
   auditTrail: AuditTrailEntry[];
   systemSettings?: SystemSettings;
   authSetupComplete?: boolean;
+  pagination?: {
+    lots: PaginationMeta;
+    jobOrders: PaginationMeta;
+    batches: PaginationMeta;
+    movements: PaginationMeta;
+    calibrationLogs: PaginationMeta;
+    auditTrail: PaginationMeta;
+  };
 }

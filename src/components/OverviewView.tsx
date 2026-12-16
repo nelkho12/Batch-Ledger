@@ -186,7 +186,7 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
           </div>
           <div className="mt-1 text-xs text-slate-500">
             {db.lots.filter((l) => l.qaStatus === 'Released' && l.qtyAvailableKg > 0).length} active lots across{' '}
-            {db.materials.length} SKUs
+            {db.materials.length} materials
           </div>
         </div>
 
@@ -477,7 +477,7 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
                 Below Reorder Point
               </span>
               <span className="text-xs font-mono tabular-nums text-slate-500">
-                {lowStockMaterials.length} SKUs
+                {lowStockMaterials.length} materials
               </span>
             </div>
             {lowStockMaterials.length === 0 ? (

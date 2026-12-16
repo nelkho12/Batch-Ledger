@@ -29,6 +29,8 @@ interface TerminalLoginScreenProps {
   envAdminConfigured: boolean;
   users: WorkstationUser[];
   initialBadge?: string | null;
+  cloudEmail?: string | null;
+  onCloudSignOut?: () => void;
   onAuthenticated: (token: string, user: WorkstationUser, interfaceMode: InterfaceMode) => void;
 }
 
@@ -37,6 +39,8 @@ export function TerminalLoginScreen({
   envAdminConfigured,
   users,
   initialBadge,
+  cloudEmail,
+  onCloudSignOut,
   onAuthenticated
 }: TerminalLoginScreenProps) {
   const sortedUsers = [...users].sort(
@@ -293,6 +297,21 @@ export function TerminalLoginScreen({
               </button>
             </div>
           </form>
+
+          {cloudEmail && onCloudSignOut && (
+            <div className="px-6 py-3 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span>
+                Cloud Workspace: <span className="font-mono font-semibold text-slate-800">{cloudEmail}</span>
+              </span>
+              <button
+                type="button"
+                onClick={onCloudSignOut}
+                className="text-[#0047B3] hover:underline font-medium"
+              >
+                Switch Google Account
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -595,6 +614,21 @@ export function TerminalLoginScreen({
               </button>
           </form>
         </div>
+
+        {cloudEmail && onCloudSignOut && (
+          <div className="px-6 py-3 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span>
+              Cloud Workspace: <span className="font-mono font-semibold text-slate-800">{cloudEmail}</span>
+            </span>
+            <button
+              type="button"
+              onClick={onCloudSignOut}
+              className="text-[#0047B3] hover:underline font-medium"
+            >
+              Switch Google Account
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

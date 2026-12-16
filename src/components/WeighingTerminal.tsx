@@ -45,6 +45,7 @@ import {
 import { hasPermission } from '../utils/permissions';
 import { GhsDiamondIcon, type PrintableLabelData } from './LabelPrintModal';
 import { RadialTargetGauge } from './RadialTargetGauge';
+import { ScaleWeightIndicator } from './ScaleWeightIndicator';
 
 interface WeighingTerminalProps {
   db: ManufacturingDatabase;
@@ -468,7 +469,7 @@ export function WeighingTerminal({
       return;
     }
 
-    setBarcodeFeedback(`No matching lot, SKU, batch, or operator badge for "${code}".`);
+    setBarcodeFeedback(`No matching lot, material, batch, or operator badge for "${code}".`);
   };
 
   const advanceToNextPending = (justConfirmedKey: string) => {
@@ -934,7 +935,7 @@ export function WeighingTerminal({
               type="text"
               value={barcodeInput}
               onChange={(e) => setBarcodeInput(e.target.value)}
-              placeholder="Scan lot, SKU, batch, or badge..."
+              placeholder="Scan lot, material, batch, or badge..."
               className="touch-key w-full sm:w-72 pl-9 pr-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
             />
           </div>
@@ -1118,6 +1119,7 @@ export function WeighingTerminal({
       {/* Full-Width Scale Station + Bottom Component Weigh Queue */}
       <div className="flex flex-col gap-4">
         {/* Full-Width Scale Station */}
+        {selectedRow ? (
         <div className="w-full border border-slate-300 bg-white text-slate-900">
           {/* Guided Step Prompt Bar + Recipe Stepper (Reference 1 & 2) */}
           <div className="px-5 py-3.5 border-b-2 border-[#003380] bg-[#0047B3] text-white space-y-2.5">
@@ -1221,6 +1223,23 @@ export function WeighingTerminal({
 
           {/* Direct 1-Tap Scale Selector Strip */}
           <div className="px-5 py-3 border-b border-slate-200 bg-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {db.scales.length === 0 && (
+              <div className="px-3 py-2 rounded border-2 border-[#0047B3] bg-white text-slate-900 shadow-sm text-left">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold inline-flex items-center gap-1.5">
+                    <Scale className="w-3.5 h-3.5 text-[#0047B3] shrink-0" />
+                    <span>Station Bench Scale</span>
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-emerald-700">
+                    BUILT-IN
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                  {formatWeightNumber(0.005, weightUnit, 3)}–{formatWeight(60, weightUnit, 0)} · d=
+                  {formatWeight(0.005, weightUnit, 3)}
+                </div>
+              </div>
+            )}
             {db.scales.map((s) => {
               const isSelected = activeScale?.id === s.id;
               const isAuto = autoSelectedScale?.id === s.id;
@@ -1292,7 +1311,6 @@ export function WeighingTerminal({
             </div>
           )}
 
-          {selectedRow ? (
             <div className="p-5 sm:p-6 space-y-5">
               {/* Dual Touchscreen Instrument Display: Left White IND890 Digital Readout + Right Radial Target Gauge */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
@@ -2096,8 +2114,15 @@ export function WeighingTerminal({
                 </div>
               )}
             </div>
-          ) : null}
         </div>
+        ) : (
+          <ScaleWeightIndicator
+            db={db}
+            activeUser={activeUser}
+            onOpenLabel={onOpenLabel}
+            statusBanner="No ingredient rows in this queue — live scale weight indicator remains active."
+          />
+        )}
 
         {/* Bottom Touch Queue of Weigh Steps */}
         <div className="w-full border border-slate-300 bg-white">

@@ -62,7 +62,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       overview: 'Floor Hub · Active Stations, Scale Readiness & Queue',
       jobOrders: 'Production Job Orders · Batch Dispatch & Step Logs',
       recipes: 'Master Formulations · Recipe Versioning, Approvals & Scaler',
-      inventory: 'Lot Inventory · FEFO Control, Raw SKUs & Mass-Balance Ledger',
+      inventory: 'Lot Inventory · FEFO Control, Raw Materials & Mass-Balance Ledger',
       scales: 'Scales & Calibration · Hardware Devices, LAN / Modbus & Check-Weights',
       compliance: 'Compliance & Audit · Batch Records, Recall & ERP Exchange',
       reports: 'Production Report · Finished Output, Raw Material Consumption & Wastage'

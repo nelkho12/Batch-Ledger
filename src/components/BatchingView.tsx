@@ -36,6 +36,7 @@ import {
 } from '../utils/calculations';
 import { hasPermission } from '../utils/permissions';
 import { LabelPrintModal, type PrintableLabelData } from './LabelPrintModal';
+import { ScaleWeightIndicator } from './ScaleWeightIndicator';
 import { StatusLabel } from './StatusLabel';
 import { WeighingTerminal } from './WeighingTerminal';
 
@@ -87,10 +88,19 @@ export function BatchingView({
   const [statusFilter, setStatusFilter] = useState<'Active' | 'Released' | 'All'>('Active');
   const [actionError, setActionError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [extraBatches, setExtraBatches] = useState<BatchRun[]>([]);
+  const [batchesHasMore, setBatchesHasMore] = useState<boolean>(
+    db.pagination?.batches?.hasMore ?? false
+  );
+  const [batchesCursor, setBatchesCursor] = useState<string | null>(
+    db.pagination?.batches?.nextCursor ?? null
+  );
+  const [loadingMoreBatches, setLoadingMoreBatches] = useState(false);
   const [editingTolMaterialId, setEditingTolMaterialId] = useState<string | null>(null);
   const [editingTolValue, setEditingTolValue] = useState<string>('');
 
   const [execTab, setExecTab] = useState<ExecStepTab>('terminal');
+  const [standaloneScaleMode, setStandaloneScaleMode] = useState(false);
   const [printLabel, setPrintLabel] = useState<PrintableLabelData | null>(null);
 
   const [weighInputs, setWeighInputs] = useState<Record<string, string>>({});
@@ -123,6 +133,7 @@ export function BatchingView({
 
   useEffect(() => {
     if (initialSelectedBatchId) {
+      setStandaloneScaleMode(false);
       setSelectedBatchId(initialSelectedBatchId);
       const target = db.batches.find((b) => b.id === initialSelectedBatchId);
       if (target) {
@@ -155,20 +166,54 @@ export function BatchingView({
     }
   }, [newBatchPreset, onClearPreset, weightUnit]);
 
+  useEffect(() => {
+    setBatchesHasMore(db.pagination?.batches?.hasMore ?? false);
+    setBatchesCursor(db.pagination?.batches?.nextCursor ?? null);
+  }, [db.pagination?.batches?.hasMore, db.pagination?.batches?.nextCursor]);
+
+  const allBatches = useMemo(() => {
+    const map = new Map<string, BatchRun>();
+    for (const b of db.batches) map.set(b.id, b);
+    for (const b of extraBatches) {
+      if (!map.has(b.id)) map.set(b.id, b);
+    }
+    return Array.from(map.values());
+  }, [db.batches, extraBatches]);
+
+  const handleLoadMoreBatches = async () => {
+    if (!batchesCursor || loadingMoreBatches) return;
+    setLoadingMoreBatches(true);
+    try {
+      const page = await api.getBatchesPage({
+        status: statusFilter === 'Released' ? 'Released' : undefined,
+        limit: 25,
+        cursor: batchesCursor
+      });
+      setExtraBatches((prev) => [...prev, ...page.items]);
+      setBatchesHasMore(page.hasMore);
+      setBatchesCursor(page.nextCursor);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to load older batches.');
+    } finally {
+      setLoadingMoreBatches(false);
+    }
+  };
+
   const filteredBatches = useMemo(() => {
     if (isTouchscreen || statusFilter === 'Active') {
-      return db.batches.filter(
+      return allBatches.filter(
         (b) => b.status === 'In Progress' || b.status === 'Planned' || b.status === 'QA Review'
       );
     }
     if (statusFilter === 'Released') {
-      return db.batches.filter((b) => b.status === 'Released');
+      return allBatches.filter((b) => b.status === 'Released');
     }
-    return db.batches;
-  }, [db.batches, isTouchscreen, statusFilter]);
+    return allBatches;
+  }, [allBatches, isTouchscreen, statusFilter]);
 
-  const selectedBatch: BatchRun | undefined =
-    db.batches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0] ?? db.batches[0];
+  const selectedBatch: BatchRun | undefined = isTouchscreen
+    ? allBatches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0]
+    : allBatches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0] ?? allBatches[0];
 
   const selectedRecipe = db.recipes.find((r) => r.id === selectedBatch?.recipeId);
   const isConfidentialMasked =
@@ -583,9 +628,37 @@ export function BatchingView({
             </div>
           )}
 
+          {isTouchscreen && (
+            <button
+              type="button"
+              onClick={() => setStandaloneScaleMode(true)}
+              className={`touch-key px-3.5 py-2 text-xs rounded border text-left transition-colors inline-flex items-center gap-2.5 shrink-0 ${
+                standaloneScaleMode || !selectedBatch
+                  ? 'bg-[#0047B3] border-[#003380] text-white shadow-sm'
+                  : 'bg-slate-50 border-slate-300 text-slate-800 hover:border-[#0047B3]'
+              }`}
+            >
+              <Scale
+                className={`w-4 h-4 shrink-0 ${
+                  standaloneScaleMode || !selectedBatch ? 'text-white' : 'text-[#0047B3]'
+                }`}
+              />
+              <div>
+                <div className="font-semibold leading-tight">Weight Indicator</div>
+                <div
+                  className={`text-[11px] font-mono ${
+                    standaloneScaleMode || !selectedBatch ? 'text-blue-100' : 'text-slate-500'
+                  }`}
+                >
+                  Scale Mode
+                </div>
+              </div>
+            </button>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
             {filteredBatches.map((batch) => {
-              const active = selectedBatch?.id === batch.id;
+              const active = (!isTouchscreen || !standaloneScaleMode) && selectedBatch?.id === batch.id;
               const bTotal = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
               const bDone = batch.allocations.reduce(
                 (s, a) => s + a.lotsUsed.filter((l) => l.verified).length,
@@ -596,6 +669,7 @@ export function BatchingView({
                   key={batch.id}
                   type="button"
                   onClick={() => {
+                    setStandaloneScaleMode(false);
                     setSelectedBatchId(batch.id);
                     if (batch.status === 'QA Review' || batch.status === 'Released') {
                       setExecTab('finish');
@@ -621,6 +695,21 @@ export function BatchingView({
                 </button>
               );
             })}
+            {!isTouchscreen && batchesHasMore && (
+              <button
+                type="button"
+                disabled={loadingMoreBatches}
+                onClick={() => void handleLoadMoreBatches()}
+                className="touch-key px-3 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded whitespace-nowrap disabled:opacity-50"
+              >
+                {loadingMoreBatches ? 'Loading...' : 'Load Older Batches'}
+              </button>
+            )}
+            {isTouchscreen && filteredBatches.length === 0 && (
+              <span className="text-xs text-slate-500 px-1">
+                No active batches queued — using standalone scale weight indicator
+              </span>
+            )}
           </div>
         </div>
 
@@ -639,8 +728,21 @@ export function BatchingView({
         )}
       </section>
 
-      {/* Main Guided Operator Station */}
-      {selectedBatch ? (
+      {/* Main Guided Operator Station or Touchscreen Scale Weight Indicator */}
+      {isTouchscreen && (standaloneScaleMode || !selectedBatch) ? (
+        <ScaleWeightIndicator
+          db={db}
+          activeUser={activeUser}
+          onOpenLabel={(lbl) => setPrintLabel(lbl)}
+          statusBanner={
+            !selectedBatch
+              ? db.batches.length === 0
+                ? 'No production batches created yet. Scale weight indicator is active for weighing; start batch jobs in the PC App.'
+                : 'No active batches in queue. Scale weight indicator is active for standalone weighing.'
+              : undefined
+          }
+        />
+      ) : selectedBatch ? (
         <section className="border border-slate-300 bg-white divide-y divide-slate-200">
           {/* Streamlined Batch Context Header + 4-Step Touch Stepper */}
           <div className="p-4 sm:p-5 bg-slate-100 space-y-4">
@@ -885,6 +987,18 @@ export function BatchingView({
               </button>
             </div>
           </div>
+
+          {isTouchscreen && execTab !== 'terminal' && (
+            <div className="p-3 sm:p-4 bg-slate-50">
+              <ScaleWeightIndicator
+                db={db}
+                activeUser={activeUser}
+                variant="compact"
+                onOpenLabel={(lbl) => setPrintLabel(lbl)}
+                onOpenFullTerminal={() => setExecTab('terminal')}
+              />
+            </div>
+          )}
 
           {actionError && (
             <div className="px-5 py-3 bg-red-50 border-y border-red-200 text-xs text-red-800 flex items-center gap-2">
@@ -1905,14 +2019,20 @@ export function BatchingView({
         </section>
       ) : (
         <div className="p-12 border border-slate-300 bg-white text-center text-sm text-slate-600 space-y-3">
-          <div>No batches match the selected filter.</div>
-          <button
-            type="button"
-            onClick={() => setStatusFilter('All')}
-            className="touch-key px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
-          >
-            Show All Batches
-          </button>
+          <div>
+            {db.batches.length === 0
+              ? 'No production batches created yet. Add raw materials, formulations, scales, and job orders in the PC App to start batching.'
+              : 'No batches match the selected filter.'}
+          </div>
+          {!isTouchscreen && db.batches.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setStatusFilter('All')}
+              className="touch-key px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
+            >
+              Show All Batches
+            </button>
+          )}
         </div>
       )}
 

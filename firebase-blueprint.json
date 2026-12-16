@@ -1,0 +1,431 @@
+{
+  "entities": {
+    "PlantWorkspace": {
+      "title": "PlantWorkspace",
+      "description": "Owner-isolated manufacturing workspace storing plant preferences and terminal auth setup flag, keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "weightUnit": { "type": "string", "enum": ["kg", "g"] },
+        "authSetupComplete": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "weightUnit", "authSetupComplete", "createdAt", "updatedAt"]
+    },
+    "RawMaterial": {
+      "title": "RawMaterial",
+      "description": "Raw material master specification with material code, cost, tolerance, allergens, and storage rules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 80 },
+        "defaultUnitCostPerKg": { "type": "number" },
+        "reorderPointKg": { "type": "number" },
+        "allergens": { "type": "array" },
+        "storageRequirement": { "type": "string", "maxLength": 80 },
+        "defaultTolerancePct": { "type": "number" },
+        "activeContentPct": { "type": "number" },
+        "preWeighedBag": { "type": "boolean" },
+        "bagWeightKg": { "type": "number" },
+        "ghsHazards": { "type": "array" },
+        "ghsSafetyText": { "type": "string", "maxLength": 300 },
+        "barcode": { "type": "string", "maxLength": 120 },
+        "nutritionPer100g": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "sku", "name", "category", "defaultUnitCostPerKg", "reorderPointKg", "allergens", "storageRequirement", "nutritionPer100g", "createdAt", "updatedAt"]
+    },
+    "InventoryLot": {
+      "title": "InventoryLot",
+      "description": "Traceable raw material lot with FEFO expiry, COA, QA disposition, and mass-balance quantities.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lotCode": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "materialId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "coaNumber": { "type": "string", "maxLength": 100 },
+        "receivedDate": { "type": "string", "maxLength": 32 },
+        "expiryDate": { "type": "string", "maxLength": 32 },
+        "qtyInitialKg": { "type": "number" },
+        "qtyAvailableKg": { "type": "number" },
+        "qtyReservedKg": { "type": "number" },
+        "unitCostPerKg": { "type": "number" },
+        "qaStatus": { "type": "string", "enum": ["Released", "Quarantine", "Hold", "Rejected"] },
+        "qaVerifiedBy": { "type": "string", "maxLength": 120 },
+        "qaNotes": { "type": "string", "maxLength": 400 },
+        "storageZone": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "lotCode", "materialId", "supplierName", "coaNumber", "receivedDate", "expiryDate", "qtyInitialKg", "qtyAvailableKg", "qtyReservedKg", "unitCostPerKg", "qaStatus", "storageZone", "createdAt", "updatedAt"]
+    },
+    "Recipe": {
+      "title": "Recipe",
+      "description": "Lean master formulation document; workflow approvals and revision snapshots live in subcollections.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "revision": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Draft", "Pending QA", "Approved", "Archived"] },
+        "confidential": { "type": "boolean" },
+        "category": { "type": "string", "maxLength": 80 },
+        "standardBatchSizeKg": { "type": "number" },
+        "expectedYieldPct": { "type": "number" },
+        "shelfLifeDays": { "type": "number" },
+        "targetSpecs": { "type": "object" },
+        "storageInstructions": { "type": "string", "maxLength": 400 },
+        "ingredients": { "type": "array" },
+        "processSteps": { "type": "array" },
+        "ccpSteps": { "type": "array" },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "approvedBy": { "type": "string", "maxLength": 120 },
+        "submittedForQaAt": { "type": "string", "maxLength": 40 },
+        "submittedForQaBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "code", "name", "revision", "status", "category", "standardBatchSizeKg", "expectedYieldPct", "shelfLifeDays", "targetSpecs", "storageInstructions", "ingredients", "ccpSteps", "updatedAtIso", "approvedBy", "createdAt", "updatedAt"]
+    },
+    "RecipeApprovalHistoryEntry": {
+      "title": "RecipeApprovalHistoryEntry",
+      "description": "Immutable recipe QA workflow approval/rejection log stored under recipes/{recipeId}/approvals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "revision": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 64 },
+        "fromStatus": { "type": "string", "maxLength": 32 },
+        "toStatus": { "type": "string", "enum": ["Draft", "Pending QA", "Approved", "Archived"] },
+        "actor": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 64 },
+        "comment": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "recipeId", "timestamp", "revision", "action", "toStatus", "actor", "actorRole", "createdAt", "updatedAt"]
+    },
+    "RecipeRevisionSnapshot": {
+      "title": "RecipeRevisionSnapshot",
+      "description": "Immutable recipe revision snapshot stored under recipes/{recipeId}/revisions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "revision": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Draft", "Pending QA", "Approved", "Archived"] },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "approvedBy": { "type": "string", "maxLength": 120 },
+        "standardBatchSizeKg": { "type": "number" },
+        "expectedYieldPct": { "type": "number" },
+        "shelfLifeDays": { "type": "number" },
+        "confidential": { "type": "boolean" },
+        "ingredients": { "type": "array" },
+        "changeSummary": { "type": "string", "maxLength": 400 },
+        "savedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "recipeId", "revision", "status", "updatedAtIso", "approvedBy", "standardBatchSizeKg", "expectedYieldPct", "shelfLifeDays", "ingredients", "changeSummary", "savedBy", "createdAt", "updatedAt"]
+    },
+    "JobOrder": {
+      "title": "JobOrder",
+      "description": "Lean production job order header; chronological event logs live in jobOrders/{jobOrderId}/eventLogs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "recipeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipeCode": { "type": "string", "maxLength": 64 },
+        "recipeName": { "type": "string", "maxLength": 160 },
+        "recipeRevision": { "type": "string", "maxLength": 32 },
+        "customerOrOrderRef": { "type": "string", "maxLength": 200 },
+        "priority": { "type": "string", "enum": ["Standard", "Rush", "Scheduled"] },
+        "status": { "type": "string", "enum": ["Open", "In Production", "QA Hold", "Completed", "Cancelled"] },
+        "targetTotalQtyKg": { "type": "number" },
+        "batchSizeLimitKg": { "type": "number" },
+        "scheduledDate": { "type": "string", "maxLength": 32 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "validUntil": { "type": "string", "maxLength": 32 },
+        "autoCancelExpired": { "type": "boolean" },
+        "productionLine": { "type": "string", "maxLength": 120 },
+        "supervisor": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 1500 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "batchIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "jobNumber", "recipeId", "recipeCode", "recipeName", "recipeRevision", "customerOrOrderRef", "priority", "status", "targetTotalQtyKg", "batchSizeLimitKg", "scheduledDate", "dueDate", "productionLine", "supervisor", "notes", "createdAtIso", "batchIds", "createdAt", "updatedAt"]
+    },
+    "ProductionEventLog": {
+      "title": "ProductionEventLog",
+      "description": "Immutable job-order dispatch and execution event stored under jobOrders/{jobOrderId}/eventLogs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobOrderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "batchNumber": { "type": "string", "maxLength": 64 },
+        "phase": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 600 },
+        "operator": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Pending", "In Progress", "Completed", "Deviation"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "jobOrderId", "timestamp", "batchNumber", "phase", "action", "details", "operator", "status", "createdAt", "updatedAt"]
+    },
+    "BatchRun": {
+      "title": "BatchRun",
+      "description": "Batch execution record containing allocated lots, actual weighed values, SOP steps, collation, and QA release.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "batchNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "finishedLotCode": { "type": "string", "maxLength": 80 },
+        "jobOrderId": { "type": "string", "maxLength": 128 },
+        "jobNumber": { "type": "string", "maxLength": 64 },
+        "batchSequenceLabel": { "type": "string", "maxLength": 64 },
+        "recipeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipeCode": { "type": "string", "maxLength": 64 },
+        "recipeName": { "type": "string", "maxLength": 160 },
+        "recipeRevision": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Planned", "In Progress", "Weighing", "Mixing", "QA Review", "Released", "Rejected", "Cancelled"] },
+        "productionLine": { "type": "string", "maxLength": 120 },
+        "leadOperator": { "type": "string", "maxLength": 120 },
+        "plannedDate": { "type": "string", "maxLength": 32 },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "targetBatchSizeKg": { "type": "number" },
+        "actualYieldKg": { "type": "number" },
+        "yieldVariancePct": { "type": "number" },
+        "expiryDate": { "type": "string", "maxLength": 32 },
+        "allergensDeclared": { "type": "array" },
+        "allocations": { "type": "array" },
+        "stepRecords": { "type": "array" },
+        "ccpLogs": { "type": "array" },
+        "preOpSanitationPassed": { "type": "boolean" },
+        "allergenCleanVerified": { "type": "boolean" },
+        "paused": { "type": "boolean" },
+        "pausedAt": { "type": "string", "maxLength": 40 },
+        "pausedBy": { "type": "string", "maxLength": 120 },
+        "overdosageRecalculated": { "type": "boolean" },
+        "recalcFactor": { "type": "number" },
+        "linearResizeApplied": { "type": "boolean" },
+        "checkAndAdjustNotes": { "type": "string", "maxLength": 400 },
+        "pickingVerified": { "type": "boolean" },
+        "pickingItems": { "type": "array" },
+        "collationVerified": { "type": "boolean" },
+        "collationItems": { "type": "array" },
+        "collationVessel": { "type": "string", "maxLength": 120 },
+        "secondSignature": { "type": "object" },
+        "qaReleaseBy": { "type": "string", "maxLength": 120 },
+        "qaReleaseAt": { "type": "string", "maxLength": 40 },
+        "qaReleaseNotes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "batchNumber", "finishedLotCode", "recipeId", "recipeCode", "recipeName", "recipeRevision", "status", "productionLine", "leadOperator", "plannedDate", "targetBatchSizeKg", "allergensDeclared", "allocations", "stepRecords", "ccpLogs", "preOpSanitationPassed", "allergenCleanVerified", "createdAt", "updatedAt"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable mass-balance ledger movement recording stock receipts, consumptions, and adjustments.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "type": { "type": "string", "enum": ["Receive", "Batch Consume", "QA Adjustment", "Scrap / Waste"] },
+        "lotId": { "type": "string", "maxLength": 128 },
+        "lotCode": { "type": "string", "maxLength": 80 },
+        "materialId": { "type": "string", "maxLength": 128 },
+        "materialName": { "type": "string", "maxLength": 160 },
+        "deltaKg": { "type": "number" },
+        "balanceAfterKg": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 120 },
+        "operator": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "timestamp", "type", "lotId", "lotCode", "materialId", "materialName", "deltaKg", "balanceAfterKg", "referenceId", "operator", "notes", "createdAt", "updatedAt"]
+    },
+    "ScaleDevice": {
+      "title": "ScaleDevice",
+      "description": "Weighing scale configuration, capacity limits, routine test plan, and LAN/Modbus telemetry settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "model": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Micro Balance", "Bench Scale", "Floor Scale"] },
+        "minKg": { "type": "number" },
+        "maxKg": { "type": "number" },
+        "readabilityKg": { "type": "number" },
+        "testWeightKg": { "type": "number" },
+        "toleranceG": { "type": "number" },
+        "calibrationStatus": { "type": "string", "enum": ["Calibrated", "Due Soon", "Out of Tolerance"] },
+        "lastCalibratedAt": { "type": "string", "maxLength": 40 },
+        "nextCalibrationDue": { "type": "string", "maxLength": 40 },
+        "certificateNumber": { "type": "string", "maxLength": 80 },
+        "certificateExpiryDate": { "type": "string", "maxLength": 32 },
+        "routineTestPlan": { "type": "object" },
+        "connectionConfig": { "type": "object" },
+        "connectionStatus": { "type": "string", "enum": ["Connected", "Disconnected", "Simulated", "Error"] },
+        "lastReadingKg": { "type": "number" },
+        "lastCommunicationAt": { "type": "string", "maxLength": 40 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "model", "category", "minKg", "maxKg", "readabilityKg", "testWeightKg", "toleranceG", "calibrationStatus", "lastCalibratedAt", "nextCalibrationDue", "createdAt", "updatedAt"]
+    },
+    "ScaleCalibrationRecord": {
+      "title": "ScaleCalibrationRecord",
+      "description": "Check-weight calibration log and certificate record for a scale device.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scaleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scaleName": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "referenceWeightKg": { "type": "number" },
+        "measuredWeightKg": { "type": "number" },
+        "deviationG": { "type": "number" },
+        "passed": { "type": "boolean" },
+        "operator": { "type": "string", "maxLength": 120 },
+        "standard": { "type": "string", "maxLength": 64 },
+        "testType": { "type": "string", "maxLength": 80 },
+        "certificateNumber": { "type": "string", "maxLength": 80 },
+        "certificateExpiryDate": { "type": "string", "maxLength": 32 },
+        "testWeightClass": { "type": "string", "maxLength": 32 },
+        "testWeightSerial": { "type": "string", "maxLength": 80 },
+        "weightChecks": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "scaleId", "scaleName", "timestamp", "referenceWeightKg", "measuredWeightKg", "deviationG", "passed", "operator", "createdAt", "updatedAt"]
+    },
+    "WorkstationUser": {
+      "title": "WorkstationUser",
+      "description": "Owner-scoped workstation operator/QA/admin profile with role permissions and hashed PIN credential.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["Weighing Operator", "Supervisor", "QA Officer", "Administrator"] },
+        "badgeBarcode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "permissions": { "type": "array" },
+        "functionAccess": { "type": "array" },
+        "pinHash": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "role", "badgeBarcode", "permissions", "functionAccess", "createdAt", "updatedAt"]
+    },
+    "AuditTrailEntry": {
+      "title": "AuditTrailEntry",
+      "description": "Immutable GMP audit trail entry capturing operator actions and dual signatures.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 64 },
+        "entityRef": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "operator": { "type": "string", "maxLength": 120 },
+        "secondSigner": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "timestamp", "category", "entityRef", "action", "details", "operator", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/plants/{plantId}": {
+      "schema": { "$ref": "#/entities/PlantWorkspace" },
+      "description": "Owner-isolated plant workspace root (plantId === Firebase Auth UID)."
+    },
+    "/plants/{plantId}/materials/{materialId}": {
+      "schema": { "$ref": "#/entities/RawMaterial" },
+      "description": "Raw material master records scoped to the plant owner."
+    },
+    "/plants/{plantId}/lots/{lotId}": {
+      "schema": { "$ref": "#/entities/InventoryLot" },
+      "description": "Inventory lot records scoped to the plant owner."
+    },
+    "/plants/{plantId}/recipes/{recipeId}": {
+      "schema": { "$ref": "#/entities/Recipe" },
+      "description": "Lean master formulations scoped to the plant owner."
+    },
+    "/plants/{plantId}/recipes/{recipeId}/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/RecipeApprovalHistoryEntry" },
+      "description": "Immutable recipe approval workflow log entries."
+    },
+    "/plants/{plantId}/recipes/{recipeId}/revisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/RecipeRevisionSnapshot" },
+      "description": "Immutable recipe revision snapshots."
+    },
+    "/plants/{plantId}/jobOrders/{jobOrderId}": {
+      "schema": { "$ref": "#/entities/JobOrder" },
+      "description": "Lean production job order headers scoped to the plant owner."
+    },
+    "/plants/{plantId}/jobOrders/{jobOrderId}/eventLogs/{eventId}": {
+      "schema": { "$ref": "#/entities/ProductionEventLog" },
+      "description": "Immutable chronological job-order dispatch and execution event logs."
+    },
+    "/plants/{plantId}/batches/{batchId}": {
+      "schema": { "$ref": "#/entities/BatchRun" },
+      "description": "Batch execution and weighing records scoped to the plant owner."
+    },
+    "/plants/{plantId}/movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Immutable mass-balance stock movement ledger entries."
+    },
+    "/plants/{plantId}/scales/{scaleId}": {
+      "schema": { "$ref": "#/entities/ScaleDevice" },
+      "description": "Registered weighing scales and hardware settings."
+    },
+    "/plants/{plantId}/calibrationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ScaleCalibrationRecord" },
+      "description": "Immutable scale check-weight calibration records."
+    },
+    "/plants/{plantId}/workstationUsers/{wsUserId}": {
+      "schema": { "$ref": "#/entities/WorkstationUser" },
+      "description": "Workstation operator badges, roles, and PIN hashes scoped strictly to the plant owner."
+    },
+    "/plants/{plantId}/auditTrail/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditTrailEntry" },
+      "description": "Immutable GMP audit trail entries."
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -141,10 +141,18 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
   const [categoryFilter, setCategoryFilter] = useState<'All' | ScaleDevice['category']>('All');
   const [search, setSearch] = useState('');
 
-  // Calibration tab filters
+  // Calibration tab filters + cursor pagination
   const [calScaleFilter, setCalScaleFilter] = useState<string>('All');
   const [calResultFilter, setCalResultFilter] = useState<'All' | 'Passed' | 'Failed'>('All');
   const [calSearch, setCalSearch] = useState('');
+  const [extraCalLogs, setExtraCalLogs] = useState<ScaleCalibrationRecord[]>([]);
+  const [calHasMore, setCalHasMore] = useState<boolean>(
+    db.pagination?.calibrationLogs?.hasMore ?? false
+  );
+  const [calCursor, setCalCursor] = useState<string | null>(
+    db.pagination?.calibrationLogs?.nextCursor ?? null
+  );
+  const [loadingCalLogs, setLoadingCalLogs] = useState(false);
 
   // Active modals
   const [connScale, setConnScale] = useState<ScaleDevice | null>(null);
@@ -201,9 +209,62 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
     });
   }, [db.scales, categoryFilter, search]);
 
+  useEffect(() => {
+    setCalHasMore(db.pagination?.calibrationLogs?.hasMore ?? false);
+    setCalCursor(db.pagination?.calibrationLogs?.nextCursor ?? null);
+  }, [db.pagination?.calibrationLogs?.hasMore, db.pagination?.calibrationLogs?.nextCursor]);
+
+  const allCalLogs = useMemo(() => {
+    const map = new Map<string, ScaleCalibrationRecord>();
+    for (const log of db.calibrationLogs) map.set(log.id, log);
+    for (const log of extraCalLogs) {
+      if (!map.has(log.id)) map.set(log.id, log);
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [db.calibrationLogs, extraCalLogs]);
+
+  const handleScaleFilterChange = async (nextScaleId: string) => {
+    setCalScaleFilter(nextScaleId);
+    setLoadingCalLogs(true);
+    try {
+      const page = await api.getCalibrationLogsPage({
+        scaleId: nextScaleId === 'All' ? undefined : nextScaleId,
+        limit: 25
+      });
+      setExtraCalLogs(page.items);
+      setCalHasMore(page.hasMore);
+      setCalCursor(page.nextCursor);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to load calibration logs.');
+    } finally {
+      setLoadingCalLogs(false);
+    }
+  };
+
+  const handleLoadMoreCalLogs = async () => {
+    if (!calCursor || loadingCalLogs) return;
+    setLoadingCalLogs(true);
+    try {
+      const page = await api.getCalibrationLogsPage({
+        scaleId: calScaleFilter === 'All' ? undefined : calScaleFilter,
+        limit: 25,
+        cursor: calCursor
+      });
+      setExtraCalLogs((prev) => [...prev, ...page.items]);
+      setCalHasMore(page.hasMore);
+      setCalCursor(page.nextCursor);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to load older calibration logs.');
+    } finally {
+      setLoadingCalLogs(false);
+    }
+  };
+
   const filteredCalLogs = useMemo(() => {
     const q = calSearch.trim().toLowerCase();
-    return db.calibrationLogs.filter((log) => {
+    return allCalLogs.filter((log) => {
       if (calScaleFilter !== 'All' && log.scaleId !== calScaleFilter) return false;
       if (calResultFilter === 'Passed' && !log.passed) return false;
       if (calResultFilter === 'Failed' && log.passed) return false;
@@ -221,13 +282,13 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
         weightsText.includes(q)
       );
     });
-  }, [db.calibrationLogs, calScaleFilter, calResultFilter, calSearch]);
+  }, [allCalLogs, calScaleFilter, calResultFilter, calSearch]);
 
   const calibratedCount = db.scales.filter((s) => s.calibrationStatus === 'Calibrated').length;
   const networkedCount = db.scales.filter(
     (s) => s.connectionConfig && s.connectionConfig.transport !== 'Simulated'
   ).length;
-  const calLogsPassed = db.calibrationLogs.filter((l) => l.passed).length;
+  const calLogsPassed = allCalLogs.filter((l) => l.passed).length;
   const certAlertCount = db.scales.filter((sc) => {
     const exp = getCertExpiryInfo(sc.certificateExpiryDate);
     return exp.status === 'expired' || exp.status === 'expiring';
@@ -833,7 +894,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={calScaleFilter}
-                onChange={(e) => setCalScaleFilter(e.target.value)}
+                onChange={(e) => void handleScaleFilterChange(e.target.value)}
                 className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
               >
                 <option value="All">All Weigh Scales</option>
@@ -1000,6 +1061,18 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                 )}
               </tbody>
             </table>
+            {calHasMore && (
+              <div className="p-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+                <button
+                  type="button"
+                  disabled={loadingCalLogs}
+                  onClick={() => void handleLoadMoreCalLogs()}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white border border-slate-300 hover:border-[#0047B3] rounded disabled:opacity-50"
+                >
+                  {loadingCalLogs ? 'Loading...' : 'Load Older Calibration Records'}
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -1147,7 +1220,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
               </div>
 
               {/* Routine Verification Plan & Initial Certification */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 p-3.5 border border-slate-300 bg-slate-50 rounded">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 p-3.5 border border-slate-300 bg-slate-50 rounded items-end">
                 <div>
                   <label className="block text-[11px] text-slate-600 mb-1">
                     Verification Standard
@@ -1155,7 +1228,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                   <select
                     value={devStandard}
                     onChange={(e) => setDevStandard(e.target.value as ScaleVerificationStandard)}
-                    className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
                   >
                     <option value="GWP™">GWP™ (Risk-Based)</option>
                     <option value="OIML R76">OIML R76</option>
@@ -1168,7 +1241,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                   <select
                     value={devTestType}
                     onChange={(e) => setDevTestType(e.target.value as ScaleTestType)}
-                    className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
                   >
                     <option value="Sensitivity & Repeatability">Sensitivity &amp; Repeatability</option>
                     <option value="Eccentricity + Repeatability">Eccentricity + Repeatability</option>
@@ -1177,12 +1250,12 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-600 mb-1">
-                    Check Frequency (Hours)
+                    Check Frequency
                   </label>
                   <select
                     value={devFreqHours}
                     onChange={(e) => setDevFreqHours(e.target.value)}
-                    className="touch-key w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900"
                   >
                     <option value="24">Every 24h (Daily)</option>
                     <option value="168">Every 168h (Weekly)</option>
@@ -1195,7 +1268,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                     value={devCertNumber}
                     onChange={(e) => setDevCertNumber(e.target.value)}
                     placeholder="ACC-..."
-                    className="touch-key w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                    className="touch-key w-full h-11 px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
                   />
                 </div>
                 <div>
@@ -1204,7 +1277,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                     type="date"
                     value={devCertExpiryDate}
                     onChange={(e) => setDevCertExpiryDate(e.target.value)}
-                    className="touch-key w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900"
+                    className="touch-key w-full h-11 px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900"
                   />
                 </div>
               </div>

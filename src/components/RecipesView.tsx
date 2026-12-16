@@ -26,6 +26,7 @@ import type {
   IngredientStage,
   ManufacturingDatabase,
   Recipe,
+  RecipeApprovalHistoryEntry,
   RecipeIngredient,
   RecipeRevisionSnapshot,
   RecipeStatus,
@@ -118,6 +119,11 @@ export function RecipesView({
   const [reviseError, setReviseError] = useState<string | null>(null);
   const [revising, setRevising] = useState(false);
 
+  // Lazy-loaded recipe subcollection history (approvals & revisions)
+  const [historyByRecipe, setHistoryByRecipe] = useState<
+    Record<string, { approvals: RecipeApprovalHistoryEntry[]; revisions: RecipeRevisionSnapshot[] }>
+  >({});
+
   const filteredRecipes = useMemo(() => {
     const q = search.trim().toLowerCase();
     return db.recipes.filter((r) => {
@@ -134,6 +140,47 @@ export function RecipesView({
   const selectedRecipe =
     db.recipes.find((r) => r.id === selectedId) ?? filteredRecipes[0] ?? db.recipes[0];
 
+  const loadRecipeSubHistory = async (recipeId: string) => {
+    try {
+      const res = await api.getRecipeHistory(recipeId, { limit: 50 });
+      setHistoryByRecipe((prev) => ({
+        ...prev,
+        [recipeId]: res
+      }));
+    } catch {
+      // Ignore transient fetch errors; in-memory entries still show
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedRecipe?.id) return;
+    void loadRecipeSubHistory(selectedRecipe.id);
+  }, [selectedRecipe?.id]);
+
+  const mergedVersionSnapshots = useMemo(() => {
+    if (!selectedRecipe) return [];
+    const fetched = historyByRecipe[selectedRecipe.id]?.revisions ?? [];
+    const map = new Map<string, RecipeRevisionSnapshot>();
+    for (const snap of selectedRecipe.versionHistory ?? []) map.set(snap.id, snap);
+    for (const snap of fetched) {
+      if (!map.has(snap.id)) map.set(snap.id, snap);
+    }
+    return Array.from(map.values());
+  }, [selectedRecipe, historyByRecipe]);
+
+  const mergedApprovalHistory = useMemo(() => {
+    if (!selectedRecipe) return [];
+    const fetched = historyByRecipe[selectedRecipe.id]?.approvals ?? [];
+    const map = new Map<string, RecipeApprovalHistoryEntry>();
+    for (const entry of selectedRecipe.approvalHistory ?? []) map.set(entry.id, entry);
+    for (const entry of fetched) {
+      if (!map.has(entry.id)) map.set(entry.id, entry);
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [selectedRecipe, historyByRecipe]);
+
   useEffect(() => {
     setScaleUnit(weightUnit);
   }, [weightUnit]);
@@ -141,7 +188,7 @@ export function RecipesView({
   useEffect(() => {
     if (selectedRecipe) {
       setTargetScaleKg(selectedRecipe.standardBatchSizeKg);
-      setSelectedSnapshotId(selectedRecipe.versionHistory?.[0]?.id ?? '');
+      setSelectedSnapshotId(mergedVersionSnapshots[0]?.id ?? '');
       setWorkflowError(null);
       setWorkflowNotice(null);
       setWorkflowComment('');
@@ -149,14 +196,14 @@ export function RecipesView({
   }, [selectedRecipe?.id]);
 
   useEffect(() => {
-    if (selectedRecipe && selectedRecipe.versionHistory && selectedRecipe.versionHistory.length > 0) {
-      if (!selectedRecipe.versionHistory.some((v) => v.id === selectedSnapshotId)) {
-        setSelectedSnapshotId(selectedRecipe.versionHistory[0].id);
+    if (mergedVersionSnapshots.length > 0) {
+      if (!mergedVersionSnapshots.some((v) => v.id === selectedSnapshotId)) {
+        setSelectedSnapshotId(mergedVersionSnapshots[0].id);
       }
     } else {
       setSelectedSnapshotId('');
     }
-  }, [selectedRecipe?.versionHistory, selectedSnapshotId]);
+  }, [mergedVersionSnapshots, selectedSnapshotId]);
 
   const metrics = useMemo(() => {
     if (!selectedRecipe) return null;
@@ -285,10 +332,12 @@ export function RecipesView({
         const updated = await api.updateRecipe(editingRecipe.id, payload);
         await onRefresh();
         setSelectedId(updated.id);
+        void loadRecipeSubHistory(updated.id);
       } else {
         const created = await api.createRecipe(payload);
         await onRefresh();
         setSelectedId(created.id);
+        void loadRecipeSubHistory(created.id);
       }
       setShowModal(false);
     } catch (err) {
@@ -328,6 +377,7 @@ export function RecipesView({
       });
       await onRefresh();
       setSelectedId(updated.id);
+      void loadRecipeSubHistory(updated.id);
       setShowReviseModal(false);
       setWorkflowNotice(`Created ${updated.revision} in Draft status; prior version archived in Version History.`);
       setDetailTab('versions');
@@ -356,6 +406,7 @@ export function RecipesView({
       });
       await onRefresh();
       setSelectedId(updated.id);
+      void loadRecipeSubHistory(updated.id);
       setWorkflowComment('');
       const labels: Record<typeof action, string> = {
         submit_qa: 'Submitted formulation to QA review queue.',
@@ -401,7 +452,7 @@ export function RecipesView({
     };
   }, [selectedRecipe, metrics, db.scales]);
 
-  const versionSnapshots = selectedRecipe?.versionHistory ?? [];
+  const versionSnapshots = mergedVersionSnapshots;
   const activeSnapshot =
     versionSnapshots.find((v) => v.id === selectedSnapshotId) ?? versionSnapshots[0] ?? null;
 
@@ -454,7 +505,7 @@ export function RecipesView({
     });
   }, [selectedRecipe, activeSnapshot, db.materials]);
 
-  const approvalHistory = selectedRecipe?.approvalHistory ?? [];
+  const approvalHistory = mergedApprovalHistory;
 
   return (
     <div className="space-y-6">
@@ -1033,7 +1084,7 @@ export function RecipesView({
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
-                        <th className="py-3 px-4">SKU &amp; Ingredient</th>
+                        <th className="py-3 px-4">Material Code &amp; Ingredient</th>
                         <th className="py-3 px-4">Stage</th>
                         <th className="py-3 px-4 text-right">Formula %</th>
                         <th className="py-3 px-4 text-right">Tol. ±%</th>
@@ -1729,7 +1780,7 @@ export function RecipesView({
                         )
                       }
                       className="touch-key px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded"
-                      title="Apply each raw material's default tolerance from Inventory SKUs"
+                      title="Apply each raw material's default tolerance from Inventory"
                     >
                       Apply Material Tolerances
                     </button>
@@ -1756,7 +1807,7 @@ export function RecipesView({
 
                 <div className="border border-slate-300 divide-y divide-slate-200">
                   <div className="grid grid-cols-12 gap-2 px-2.5 py-2 bg-slate-50 text-[11px] font-semibold text-slate-600">
-                    <div className="col-span-5">Raw Material SKU</div>
+                    <div className="col-span-5">Raw Material</div>
                     <div className="col-span-3">Stage</div>
                     <div className="col-span-2 text-right">Formula %</div>
                     <div className="col-span-1 text-right">Tol ±%</div>

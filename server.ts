@@ -13,10 +13,23 @@ import {
   defaultProcessStepsForRecipe,
   loadDatabase,
   makeId,
+  readRawDatabaseSnapshot,
   recordAudit,
+  restoreRawDatabaseSnapshot,
   roundKg,
   saveDatabase
 } from './server/store.ts';
+import {
+  consumePendingDirtyDb,
+  ensureAuthHydratedFromFirestore,
+  ensureWorkspaceHydratedFromFirestore,
+  fetchJobOrderEvents,
+  fetchPaginatedCollection,
+  fetchRecipeHistory,
+  FirebaseAuthError,
+  flushDatabaseToFirestore,
+  runWithFirebaseContext
+} from './server/firestoreSync.ts';
 import {
   hashPin,
   isEnvAdminConfigured,
@@ -43,6 +56,7 @@ import {
 } from './src/utils/permissions.ts';
 import type {
   Allergen,
+  AuditTrailEntry,
   BatchRun,
   GhsHazard,
   InventoryLot,
@@ -61,6 +75,7 @@ import type {
   ScaleDevice,
   ScaleWeightCheckPoint,
   StepRecordStatus,
+  StockMovement,
   SystemSettings,
   UserGroupRole,
   WeightDisplayUnit,
@@ -79,6 +94,79 @@ declare global {
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+// Health check (does not require Firebase user token)
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, timestamp: new Date().toISOString() });
+});
+
+// Hydrate plant database lazily from Firestore and atomically sync mutations using forwarded user token
+const AUTH_LIGHT_PATHS = new Set(['/auth/status', '/auth/setup', '/auth/login', '/auth/logout']);
+
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+
+  const tokenHeader = req.headers['x-firebase-token'];
+  const rawToken = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+  const firebaseToken = rawToken?.trim() || '';
+  if (!firebaseToken) {
+    res.status(401).json({
+      error: 'Google Cloud sign-in is required to access persistent plant storage.'
+    });
+    return;
+  }
+
+  try {
+    if (AUTH_LIGHT_PATHS.has(req.path)) {
+      await ensureAuthHydratedFromFirestore(firebaseToken);
+    } else {
+      await ensureWorkspaceHydratedFromFirestore(firebaseToken);
+    }
+  } catch (err) {
+    const status = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Unable to connect to Firebase cloud database.'
+    });
+    return;
+  }
+
+  const runInsideContext = () => {
+    const prevSnapshot = readRawDatabaseSnapshot();
+    const origJson = res.json.bind(res);
+    res.json = ((body?: unknown) => {
+      const pendingDb = consumePendingDirtyDb();
+      if (!pendingDb) {
+        return origJson(body);
+      }
+      flushDatabaseToFirestore(pendingDb, firebaseToken)
+        .then(() => origJson(body))
+        .catch((err) => {
+          console.error('Firestore persistence error:', err);
+          restoreRawDatabaseSnapshot(prevSnapshot);
+          const status = err instanceof FirebaseAuthError ? err.statusCode : 500;
+          res.status(status);
+          origJson({
+            error: err instanceof Error ? err.message : 'Failed to save changes to Firebase.'
+          });
+        });
+      return res;
+    }) as typeof res.json;
+
+    next();
+  };
+
+  try {
+    runWithFirebaseContext(firebaseToken, runInsideContext);
+  } catch (err) {
+    const status = err instanceof FirebaseAuthError ? err.statusCode : 401;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Invalid Firebase session token.'
+    });
+  }
+});
 
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
   const header = req.headers.authorization;
@@ -132,11 +220,6 @@ function requireAnyPerm(perms: PermissionKey[]) {
     });
   };
 }
-
-// Health check
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, timestamp: new Date().toISOString() });
-});
 
 // Public pre-login terminal status & directory (no manufacturing data or secrets)
 app.get('/api/auth/status', (_req, res) => {
@@ -382,13 +465,151 @@ app.patch('/api/users/:id', requirePerm('action:userAdmin'), (req, res) => {
   res.json(sanitizeUser(user));
 });
 
-// Get full manufacturing state (authenticated, credential hashes stripped)
+// Get bounded operational manufacturing state (authenticated, credential hashes stripped)
 app.get('/api/state', requireAuth, (_req, res) => {
   try {
     const db = loadDatabase();
     res.json(sanitizeDatabase(db));
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load database.' });
+  }
+});
+
+// Cursor-paginated Firestore query endpoints for large/historical collections & subcollections
+app.get('/api/lots', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const qaStatus = typeof req.query.qaStatus === 'string' ? req.query.qaStatus : undefined;
+    const materialId = typeof req.query.materialId === 'string' ? req.query.materialId : undefined;
+    const page = await fetchPaginatedCollection<InventoryLot>(token, 'lots', {
+      limit,
+      cursor,
+      filters: { qaStatus, materialId }
+    });
+    res.json(page);
+  } catch (err) {
+    const status = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to load inventory lots.' });
+  }
+});
+
+app.get('/api/job-orders', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const page = await fetchPaginatedCollection<JobOrder>(token, 'jobOrders', {
+      limit,
+      cursor,
+      filters: { status }
+    });
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load job orders.' });
+  }
+});
+
+app.get('/api/job-orders/:id/events', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const page = await fetchJobOrderEvents(token, req.params.id, limit, cursor);
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load job order events.' });
+  }
+});
+
+app.get('/api/recipes/:id/history', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const history = await fetchRecipeHistory(token, req.params.id, limit);
+    res.json(history);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load recipe history.' });
+  }
+});
+
+app.get('/api/batches', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const jobOrderId = typeof req.query.jobOrderId === 'string' ? req.query.jobOrderId : undefined;
+    const page = await fetchPaginatedCollection<BatchRun>(token, 'batches', {
+      limit,
+      cursor,
+      filters: { status, jobOrderId }
+    });
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load batches.' });
+  }
+});
+
+app.get('/api/movements', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const type = typeof req.query.type === 'string' ? req.query.type : undefined;
+    const materialId = typeof req.query.materialId === 'string' ? req.query.materialId : undefined;
+    const page = await fetchPaginatedCollection<StockMovement>(token, 'movements', {
+      limit,
+      cursor,
+      filters: { type, materialId }
+    });
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load stock movements.' });
+  }
+});
+
+app.get('/api/calibration-logs', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const scaleId = typeof req.query.scaleId === 'string' ? req.query.scaleId : undefined;
+    const page = await fetchPaginatedCollection<ScaleCalibrationRecord>(token, 'calibrationLogs', {
+      limit,
+      cursor,
+      filters: { scaleId }
+    });
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load calibration logs.' });
+  }
+});
+
+app.get('/api/audit-trail', requireAuth, async (req, res) => {
+  try {
+    const token = String(req.headers['x-firebase-token'] || '').trim();
+    const limit = Number(req.query.limit) || 25;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const operator = typeof req.query.operator === 'string' ? req.query.operator : undefined;
+    const page = await fetchPaginatedCollection<AuditTrailEntry>(token, 'auditTrail', {
+      limit,
+      cursor,
+      filters: { category, operator }
+    });
+    res.json(page);
+  } catch (err) {
+    const code = err instanceof FirebaseAuthError ? err.statusCode : 500;
+    res.status(code).json({ error: err instanceof Error ? err.message : 'Failed to load audit trail.' });
   }
 });
 
@@ -1092,7 +1313,7 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
 });
 
 // Create a new controlled revision snapshot (and optionally restore an archived snapshot into a Draft)
-app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), (req, res) => {
+app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), async (req, res) => {
   const actor = req.authUser!;
   const { id } = req.params;
   const body = req.body as {
@@ -1123,6 +1344,11 @@ app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), (req, res)
   let restoredSnapshot: RecipeRevisionSnapshot | undefined;
   if (body.restoreFromSnapshotId) {
     restoredSnapshot = recipe.versionHistory.find((v) => v.id === body.restoreFromSnapshotId);
+    if (!restoredSnapshot) {
+      const token = String(req.headers['x-firebase-token'] || '').trim();
+      const loaded = await fetchRecipeHistory(token, recipe.id, 50);
+      restoredSnapshot = loaded.revisions.find((v) => v.id === body.restoreFromSnapshotId);
+    }
     if (!restoredSnapshot) {
       res.status(404).json({ error: 'Historical snapshot not found for restoration.' });
       return;

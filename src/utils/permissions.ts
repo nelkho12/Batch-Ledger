@@ -74,7 +74,7 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   {
     key: 'action:skuCreate',
     group: 'Inventory & Warehouse',
-    label: 'Create Raw Material SKUs',
+    label: 'Create Raw Materials',
     description: 'Define new raw material items, allergens, GHS hazards, and potency specs.'
   },
   {
@@ -202,7 +202,7 @@ export const ROLE_LEVELS: Record<UserGroupRole, RoleLevelInfo> = {
   Administrator: {
     level: 4,
     label: 'Level 4 · System Administrator',
-    summary: 'Unrestricted access across formulations, SKUs, calibration, ERP exchange, and users.',
+    summary: 'Unrestricted access across formulations, materials, calibration, ERP exchange, and users.',
     permissions: [
       'view:operate',
       'action:weigh',
