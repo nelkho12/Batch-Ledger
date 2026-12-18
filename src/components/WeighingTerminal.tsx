@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,8 +8,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Delete,
+  Eye,
   EyeOff,
   FileText,
+  KeyRound,
   Layers,
   Lock,
   MessageSquare,
@@ -24,6 +26,7 @@ import {
   Split,
   Unlock,
   UserCheck,
+  X,
   Zap
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -32,6 +35,7 @@ import type {
   InterfaceMode,
   ManufacturingDatabase,
   ScaleDevice,
+  TouchscreenUiSettings,
   UserGroupRole,
   WeightDisplayUnit,
   WorkstationUser
@@ -52,6 +56,7 @@ interface WeighingTerminalProps {
   batch: BatchRun;
   activeUser: WorkstationUser;
   interfaceMode?: InterfaceMode;
+  touchSettings?: TouchscreenUiSettings;
   onSelectBatch: (batchId: string) => void;
   onRequestSwitchUser: (badgeBarcode: string) => void;
   onRefresh: () => Promise<void>;
@@ -84,12 +89,15 @@ export function WeighingTerminal({
   batch,
   activeUser,
   interfaceMode = 'touchscreen',
+  touchSettings,
   onSelectBatch,
   onRequestSwitchUser,
   onRefresh,
   onOpenLabel
 }: WeighingTerminalProps) {
   const isTouchscreen = interfaceMode === 'touchscreen';
+  const showRadialGauge = !isTouchscreen || !touchSettings ? true : touchSettings.showRadialGauge;
+  const readoutSize = isTouchscreen && touchSettings ? touchSettings.readoutSize : 'standard';
   const weightUnit: WeightDisplayUnit = db.systemSettings?.weightUnit ?? 'kg';
   const canWeigh = hasPermission(activeUser, 'action:weigh');
   const canOverdoseRecalc = hasPermission(activeUser, 'action:overdoseRecalc');
@@ -230,26 +238,61 @@ export function WeighingTerminal({
   const [scaleGrossKg, setScaleGrossKg] = useState<number>(0);
   const [tareOffsetKg, setTareOffsetKg] = useState<number>(0);
   const [keypadBuffer, setKeypadBuffer] = useState<string>('');
-  const [keypadLocked, setKeypadLocked] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('weighing_keypad_locked') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [keypadLocked, setKeypadLocked] = useState<boolean>(true);
+  const [keypadUnlockPromptOpen, setKeypadUnlockPromptOpen] = useState(false);
+  const [keypadAuthUserId, setKeypadAuthUserId] = useState<string>('');
+  const [keypadUnlockPassword, setKeypadUnlockPassword] = useState('');
+  const [keypadShowPassword, setKeypadShowPassword] = useState(false);
+  const [keypadUnlockError, setKeypadUnlockError] = useState<string | null>(null);
+  const [keypadUnlocking, setKeypadUnlocking] = useState(false);
+
+  const openKeypadUnlockPrompt = () => {
+    const preferredUser =
+      (activeUser.hasPin ? activeUser.id : undefined) ??
+      authorizedReweighUsers.find((u) => u.hasPin)?.id ??
+      authorizedReweighUsers[0]?.id ??
+      activeUser.id;
+    setKeypadAuthUserId(preferredUser);
+    setKeypadUnlockPassword('');
+    setKeypadShowPassword(false);
+    setKeypadUnlockError(null);
+    setKeypadUnlockPromptOpen(true);
+  };
+
   const toggleKeypadLock = () => {
-    setKeypadLocked((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('weighing_keypad_locked', String(next));
-      } catch {
-        // ignore storage failures
-      }
-      if (next) {
-        setKeypadBuffer('');
-      }
-      return next;
-    });
+    if (keypadLocked) {
+      openKeypadUnlockPrompt();
+    } else {
+      setKeypadLocked(true);
+      setKeypadBuffer('');
+    }
+  };
+
+  const handleSubmitKeypadUnlock = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!keypadUnlockPassword.trim()) {
+      setKeypadUnlockError('Enter your password or terminal PIN to unlock the keypad.');
+      return;
+    }
+    setKeypadUnlockError(null);
+    setKeypadUnlocking(true);
+    try {
+      const res = await api.unlockKeypad({
+        authUserId: keypadAuthUserId,
+        authPassword: keypadUnlockPassword.trim(),
+        batchId: targetBatch.id
+      });
+      setKeypadLocked(false);
+      setKeypadUnlockPromptOpen(false);
+      setKeypadUnlockPassword('');
+      setBarcodeFeedback(`Manual keypad unlocked (authorized by ${res.authorizedBy}).`);
+    } catch (err) {
+      setKeypadUnlockError(
+        err instanceof Error ? err.message : 'Password verification failed. Keypad remains locked.'
+      );
+    } finally {
+      setKeypadUnlocking(false);
+    }
   };
   const [barcodeInput, setBarcodeInput] = useState('');
   const [barcodeFeedback, setBarcodeFeedback] = useState<string | null>(null);
@@ -288,6 +331,38 @@ export function WeighingTerminal({
     availableVerifiers[0]?.role ?? 'Supervisor'
   );
 
+  // Password Authorization Frame Pop-up for Re-weigh
+  const authorizedReweighUsers = useMemo(
+    () =>
+      db.users.filter(
+        (u) =>
+          hasPermission(u, 'action:weigh') ||
+          hasPermission(u, 'action:batchManage') ||
+          hasPermission(u, 'action:overdoseRecalc')
+      ),
+    [db.users]
+  );
+  const [reweighPrompt, setReweighPrompt] = useState<{
+    mode: 'reset' | 'overwrite';
+    row: WeighTargetRow;
+    asPreWeighed?: boolean;
+    weightToCommit?: number;
+  } | null>(null);
+  const [reweighAuthUserId, setReweighAuthUserId] = useState<string>(() => {
+    if (activeUser.hasPin) return activeUser.id;
+    return (
+      authorizedReweighUsers.find((u) => u.hasPin)?.id ??
+      authorizedReweighUsers[0]?.id ??
+      activeUser.id
+    );
+  });
+  const [reweighPassword, setReweighPassword] = useState('');
+  const [reweighShowPassword, setReweighShowPassword] = useState(false);
+  const [reweighReason, setReweighReason] = useState('');
+  const [reweighError, setReweighError] = useState<string | null>(null);
+
+  const reweighZeroRef = useRef<string | null>(null);
+
   // Reset simulated scale reading smoothly when switching item (unless polling live hardware)
   useEffect(() => {
     if (!selectedRow) return;
@@ -295,8 +370,13 @@ export function WeighingTerminal({
       setTareOffsetKg(0);
     }
     if (!isHardwareScale || !autoPollHardware) {
-      const nextGross = selectedRow.actualWeighedKg ?? effectiveTargetKg;
-      setScaleGrossKg(autoTareEnabled ? nextGross + tareOffsetKg : nextGross);
+      if (reweighZeroRef.current === currentRowKey) {
+        reweighZeroRef.current = null;
+        setScaleGrossKg(autoTareEnabled ? tareOffsetKg : 0);
+      } else {
+        const nextGross = selectedRow.actualWeighedKg ?? effectiveTargetKg;
+        setScaleGrossKg(autoTareEnabled ? nextGross + tareOffsetKg : nextGross);
+      }
     }
     setKeypadBuffer('');
     setOperatorNote('');
@@ -305,6 +385,7 @@ export function WeighingTerminal({
     setShowPartialPanel(false);
     setErrorMsg(null);
   }, [
+    currentRowKey,
     selectedRow?.batchId,
     selectedRow?.materialId,
     selectedRow?.lotId,
@@ -490,6 +571,12 @@ export function WeighingTerminal({
     if (!selectedRow) return;
     const confirmedKey = `${selectedRow.batchId}:${selectedRow.materialId}:${selectedRow.lotId}`;
     const weightToCommit = asPreWeighed ? selectedRow.allocatedKg : netScaleKg;
+
+    if (selectedRow.verified) {
+      openReweighPrompt(selectedRow, 'overwrite', asPreWeighed, weightToCommit);
+      return;
+    }
+
     setErrorMsg(null);
     setSaving(true);
     setAutoAcceptCountdown(null);
@@ -515,6 +602,105 @@ export function WeighingTerminal({
       advanceToNextPending(confirmedKey);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to confirm weight.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openReweighPrompt = (
+    row: WeighTargetRow,
+    mode: 'reset' | 'overwrite' = 'reset',
+    asPreWeighed = false,
+    weightToCommit?: number
+  ) => {
+    setAutoAcceptCountdown(null);
+    setReweighError(null);
+    setReweighPassword('');
+    setReweighShowPassword(false);
+    setReweighReason(operatorNote.trim() || 'Accidental wrong weight — re-weigh required');
+    const preferredUser =
+      (activeUser.hasPin ? activeUser.id : undefined) ??
+      authorizedReweighUsers.find((u) => u.hasPin)?.id ??
+      authorizedReweighUsers[0]?.id ??
+      activeUser.id;
+    setReweighAuthUserId(preferredUser);
+    setReweighPrompt({ mode, row, asPreWeighed, weightToCommit });
+  };
+
+  const handleSubmitReweighAuth = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!reweighPrompt) return;
+    if (!reweighPassword.trim()) {
+      setReweighError('Enter your password or terminal PIN to authorize re-weigh.');
+      return;
+    }
+
+    const { mode, row, asPreWeighed = false, weightToCommit } = reweighPrompt;
+    const rowKey = `${row.batchId}:${row.materialId}:${row.lotId}`;
+    setReweighError(null);
+    setErrorMsg(null);
+    setSaving(true);
+
+    try {
+      if (mode === 'overwrite') {
+        const nextKg = weightToCommit ?? (asPreWeighed ? row.allocatedKg : netScaleKg);
+        await api.weighBatchIngredient(row.batchId, {
+          materialId: row.materialId,
+          lotId: row.lotId,
+          actualWeighedKg: nextKg,
+          verified: true,
+          operator: activeUser.name,
+          scaleId: asPreWeighed ? undefined : activeScale?.id,
+          preWeighed: asPreWeighed,
+          operatorNotes: reweighReason.trim() || operatorNote.trim() || undefined,
+          authUserId: reweighAuthUserId,
+          authPassword: reweighPassword.trim()
+        });
+        await onRefresh();
+        if (autoPrintLabel) {
+          handlePrintWeighLabel({
+            ...row,
+            actualWeighedKg: nextKg,
+            verified: true
+          });
+        }
+        setReweighPrompt(null);
+        setReweighPassword('');
+        setBarcodeFeedback(
+          `Re-weigh confirmed for ${row.materialName} (${row.lotCode}): ${formatWeight(nextKg, weightUnit, 3)}.`
+        );
+        advanceToNextPending(rowKey);
+      } else {
+        await api.weighBatchIngredient(row.batchId, {
+          materialId: row.materialId,
+          lotId: row.lotId,
+          verified: false,
+          operator: activeUser.name,
+          operatorNotes: reweighReason.trim() || 'Re-weigh requested from Component Weigh Queue',
+          authUserId: reweighAuthUserId,
+          authPassword: reweighPassword.trim()
+        });
+        await onRefresh();
+        reweighZeroRef.current = rowKey;
+        setSelectedKey(rowKey);
+        if (row.batchId !== batch.id) {
+          onSelectBatch(row.batchId);
+        }
+        if (!isHardwareScale || !autoPollHardware) {
+          setScaleGrossKg(autoTareEnabled ? tareOffsetKg : 0);
+        }
+        setKeypadBuffer('');
+        setHasWeightActivity(false);
+        setReweighPrompt(null);
+        setReweighPassword('');
+        setBarcodeFeedback(
+          `Re-weigh unlocked for ${row.materialName} (${row.lotCode}). Place container on scale to weigh again.`
+        );
+      }
+    } catch (err) {
+      setReweighError(
+        err instanceof Error ? err.message : 'Password verification failed for re-weigh.'
+      );
     } finally {
       setSaving(false);
     }
@@ -1316,7 +1502,7 @@ export function WeighingTerminal({
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
                 {/* Left: Crisp White IND890-Style Digital Panel + Linear Tolerance Bar */}
                 <div
-                  className={`xl:col-span-7 h-full border-2 p-5 flex flex-col justify-between gap-4 transition-colors ${
+                  className={`${showRadialGauge ? 'xl:col-span-7' : 'xl:col-span-12'} h-full border-2 p-5 flex flex-col justify-between gap-4 transition-colors ${
                     overdoseAlarm
                       ? 'blink-overdose-panel'
                       : underdoseAlarm
@@ -1348,7 +1534,13 @@ export function WeighingTerminal({
                         </span>
                       </div>
                       <div
-                        className={`pt-1 font-mono tabular-nums text-6xl sm:text-7xl xl:text-[5.25rem] font-bold tracking-tight leading-none whitespace-nowrap ${
+                        className={`pt-1 font-mono tabular-nums font-bold tracking-tight leading-none whitespace-nowrap ${
+                          readoutSize === 'compact'
+                            ? 'text-4xl sm:text-5xl xl:text-6xl'
+                            : readoutSize === 'large'
+                            ? 'text-6xl sm:text-8xl xl:text-[6.25rem]'
+                            : 'text-6xl sm:text-7xl xl:text-[5.25rem]'
+                        } ${
                           inTolerance
                             ? 'text-emerald-700'
                             : isOverdose
@@ -1359,7 +1551,13 @@ export function WeighingTerminal({
                         }`}
                       >
                         {formatWeightNumber(netScaleKg, weightUnit, 3)}{' '}
-                        <span className="text-3xl sm:text-4xl xl:text-5xl font-semibold text-slate-500">
+                        <span
+                          className={`font-semibold text-slate-500 ${
+                            readoutSize === 'compact'
+                              ? 'text-xl sm:text-2xl xl:text-3xl'
+                              : 'text-3xl sm:text-4xl xl:text-5xl'
+                          }`}
+                        >
                           {weightUnit}
                         </span>
                       </div>
@@ -1532,25 +1730,27 @@ export function WeighingTerminal({
                 </div>
 
                 {/* Right: Circular Radial Target Dial (Reference 2) */}
-                <div className="xl:col-span-5 flex flex-col">
-                  <RadialTargetGauge
-                    targetKg={effectiveTargetKg}
-                    actualKg={netScaleKg}
-                    lowerLimitKg={lowerLimitKg}
-                    upperLimitKg={upperLimitKg}
-                    tolerancePct={selectedRow.tolerancePct}
-                    inTolerance={inTolerance}
-                    isOverdose={isOverdose}
-                    isUnderdose={isUnderdose}
-                    overdoseAlarm={overdoseAlarm}
-                    underdoseAlarm={underdoseAlarm}
-                    sku={selectedRow.sku}
-                    materialName={selectedRow.materialName}
-                    stage={selectedRow.stage}
-                    scaleCategory={activeScale?.category ?? 'Bench Scale'}
-                    weightUnit={weightUnit}
-                  />
-                </div>
+                {showRadialGauge && (
+                  <div className="xl:col-span-5 flex flex-col">
+                    <RadialTargetGauge
+                      targetKg={effectiveTargetKg}
+                      actualKg={netScaleKg}
+                      lowerLimitKg={lowerLimitKg}
+                      upperLimitKg={upperLimitKg}
+                      tolerancePct={selectedRow.tolerancePct}
+                      inTolerance={inTolerance}
+                      isOverdose={isOverdose}
+                      isUnderdose={isUnderdose}
+                      overdoseAlarm={overdoseAlarm}
+                      underdoseAlarm={underdoseAlarm}
+                      sku={selectedRow.sku}
+                      materialName={selectedRow.materialName}
+                      stage={selectedRow.stage}
+                      scaleCategory={activeScale?.category ?? 'Bench Scale'}
+                      weightUnit={weightUnit}
+                    />
+                  </div>
+                )}
               </div>
 
               {/* Ergonomic Operator Touch Controls */}
@@ -1978,15 +2178,30 @@ export function WeighingTerminal({
                           ? 'Recording Weight...'
                           : autoAcceptCountdown !== null
                           ? `Auto-Accepting ${formatWeight(netScaleKg, weightUnit, 3)} (${autoAcceptCountdown.toFixed(1)}s)...`
+                          : selectedRow.verified
+                          ? `Update Weight · Confirm ${formatWeight(netScaleKg, weightUnit, 3)}`
                           : `OK · Confirm ${formatWeight(netScaleKg, weightUnit, 3)} & Advance`}
                       </span>
                     </button>
+
+                    {selectedRow.verified && (
+                      <button
+                        type="button"
+                        disabled={saving || targetBatch.paused}
+                        onClick={() => openReweighPrompt(selectedRow, 'reset')}
+                        title="Enter password to clear accidental weight and re-weigh this component from zero"
+                        className="touch-key min-h-[60px] inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-amber-50 hover:bg-amber-100 border-2 border-amber-500 text-amber-900 rounded disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        <span>Re-weigh</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
                       disabled={saving || targetBatch.paused}
                       onClick={() => void handleConfirmWeight(true)}
-                      title="Verify pre-weighed supplier bag/drum by COA & label weight without scale capture"
+                      title="Verify pre-weighed bag/drum by COA & label weight without scale capture"
                       className="touch-key min-h-[60px] inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-white hover:bg-blue-50 border-2 border-[#0047B3] text-[#0047B3] rounded disabled:opacity-40 whitespace-nowrap"
                     >
                       <PackageCheck className="w-4 h-4" />
@@ -2246,6 +2461,391 @@ export function WeighingTerminal({
           </ul>
         </div>
       </div>
+
+      {/* Password Authorization Pop-up Frame for Re-weigh */}
+      {reweighPrompt && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reweigh-auth-title"
+        >
+          <div className="w-full max-w-md bg-white border-2 border-[#0047B3] rounded shadow-xl overflow-hidden text-slate-900">
+            <div className="px-4 py-3 bg-[#0047B3] text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <h3 id="reweigh-auth-title" className="text-sm font-display font-bold truncate">
+                  Password Required to Re-weigh
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setReweighPrompt(null);
+                  setReweighPassword('');
+                  setReweighError(null);
+                }}
+                aria-label="Close password dialog"
+                className="p-1 rounded hover:bg-white/15 text-white disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitReweighAuth(e)} className="p-4 space-y-3.5 text-xs">
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900 truncate">
+                    {reweighPrompt.row.materialName}
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-[#0047B3] shrink-0">
+                    {reweighPrompt.row.sku}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-700 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span>Lot: {reweighPrompt.row.lotCode}</span>
+                  <span>·</span>
+                  <span>
+                    Recorded:{' '}
+                    <strong className="text-slate-900">
+                      {formatWeight(
+                        reweighPrompt.row.actualWeighedKg ?? reweighPrompt.row.allocatedKg,
+                        weightUnit,
+                        3
+                      )}
+                    </strong>
+                  </span>
+                  {reweighPrompt.mode === 'overwrite' && reweighPrompt.weightToCommit !== undefined && (
+                    <>
+                      <span>-&gt;</span>
+                      <span>
+                        New:{' '}
+                        <strong className="text-[#0047B3]">
+                          {formatWeight(reweighPrompt.weightToCommit, weightUnit, 3)}
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="reweigh-auth-user"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Authorizing User
+                </label>
+                <select
+                  id="reweigh-auth-user"
+                  value={reweighAuthUserId}
+                  onChange={(e) => {
+                    setReweighAuthUserId(e.target.value);
+                    setReweighError(null);
+                  }}
+                  className="touch-key w-full px-3 py-2 bg-white border border-slate-300 rounded text-slate-900 font-medium"
+                >
+                  {authorizedReweighUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} ({u.role}){u.hasPin ? '' : ' — No PIN set'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="reweigh-auth-password"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Password / Terminal PIN
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="reweigh-auth-password"
+                    type={reweighShowPassword ? 'text' : 'password'}
+                    autoFocus
+                    autoComplete="off"
+                    value={reweighPassword}
+                    onChange={(e) => {
+                      setReweighPassword(e.target.value);
+                      setReweighError(null);
+                    }}
+                    placeholder="Enter password or PIN..."
+                    className="touch-key w-full pl-9 pr-10 py-2 font-mono text-sm bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setReweighShowPassword((v) => !v)}
+                    aria-label={reweighShowPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 p-1 text-slate-500 hover:text-slate-800"
+                  >
+                    {reweighShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                {/* Compact Touch PIN Keypad */}
+                <div className="mt-2 grid grid-cols-6 gap-1.5 font-mono text-xs font-semibold">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((digit) => (
+                    <button
+                      key={digit}
+                      type="button"
+                      onClick={() => {
+                        setReweighPassword((prev) => (prev.length >= 24 ? prev : prev + digit));
+                        setReweighError(null);
+                      }}
+                      className="py-2 bg-slate-100 hover:bg-blue-50 border border-slate-300 rounded text-slate-900 active:scale-[0.97]"
+                    >
+                      {digit}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReweighPassword((prev) => prev.slice(0, -1));
+                      setReweighError(null);
+                    }}
+                    aria-label="Backspace password"
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 flex items-center justify-center"
+                  >
+                    <Delete className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReweighPassword('');
+                      setReweighError(null);
+                    }}
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 text-[11px]"
+                  >
+                    CLR
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="reweigh-auth-reason"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Re-weigh Reason (Audit Log)
+                </label>
+                <input
+                  id="reweigh-auth-reason"
+                  type="text"
+                  value={reweighReason}
+                  onChange={(e) => setReweighReason(e.target.value)}
+                  placeholder="Reason for re-weighing this component..."
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
+                />
+              </div>
+
+              {reweighError && (
+                <div className="p-2.5 bg-red-50 border border-red-300 rounded text-red-800 font-medium">
+                  {reweighError}
+                </div>
+              )}
+
+              <div className="pt-1 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    setReweighPrompt(null);
+                    setReweighPassword('');
+                    setReweighError(null);
+                  }}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || !reweighPassword.trim()}
+                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] border border-[#003380] rounded disabled:opacity-40"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>
+                    {saving
+                      ? 'Verifying...'
+                      : reweighPrompt.mode === 'overwrite'
+                      ? 'Authorize & Update Weight'
+                      : 'Authorize & Re-weigh'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Password Authorization Frame Pop-up for Unlocking Manual Keypad */}
+      {keypadUnlockPromptOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="keypad-unlock-modal-title"
+        >
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl max-w-md w-full overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0047B3] border-b border-[#003380] flex items-center justify-between text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <h3 id="keypad-unlock-modal-title" className="text-sm font-display font-bold truncate">
+                  Unlock Manual Keypad Entry
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={keypadUnlocking}
+                onClick={() => {
+                  setKeypadUnlockPromptOpen(false);
+                  setKeypadUnlockPassword('');
+                  setKeypadUnlockError(null);
+                }}
+                aria-label="Close keypad unlock authorization dialog"
+                className="p-1 text-blue-100 hover:text-white rounded disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitKeypadUnlock} className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded text-amber-900 flex items-start gap-2">
+                <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                <span>
+                  Authorized password or terminal PIN required to unlock manual numpad entry.
+                </span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="keypad-auth-user"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Authorizing User
+                </label>
+                <select
+                  id="keypad-auth-user"
+                  value={keypadAuthUserId}
+                  onChange={(e) => {
+                    setKeypadAuthUserId(e.target.value);
+                    setKeypadUnlockError(null);
+                  }}
+                  className="touch-key w-full px-3 py-2 bg-white border border-slate-300 rounded text-slate-900 font-medium"
+                >
+                  {authorizedReweighUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} ({u.role}){u.hasPin ? '' : ' — No PIN set'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="keypad-auth-password"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Password / Terminal PIN
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="keypad-auth-password"
+                    type={keypadShowPassword ? 'text' : 'password'}
+                    autoFocus
+                    autoComplete="off"
+                    value={keypadUnlockPassword}
+                    onChange={(e) => {
+                      setKeypadUnlockPassword(e.target.value);
+                      setKeypadUnlockError(null);
+                    }}
+                    placeholder="Enter password or PIN..."
+                    className="touch-key w-full pl-9 pr-10 py-2 font-mono text-sm bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setKeypadShowPassword((v) => !v)}
+                    aria-label={keypadShowPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 p-1 text-slate-500 hover:text-slate-800"
+                  >
+                    {keypadShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                <div className="mt-2 grid grid-cols-6 gap-1.5 font-mono text-xs font-semibold">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((digit) => (
+                    <button
+                      key={digit}
+                      type="button"
+                      onClick={() => {
+                        setKeypadUnlockPassword((prev) => (prev.length >= 24 ? prev : prev + digit));
+                        setKeypadUnlockError(null);
+                      }}
+                      className="py-2 bg-slate-100 hover:bg-blue-50 border border-slate-300 rounded text-slate-900 active:scale-[0.97]"
+                    >
+                      {digit}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeypadUnlockPassword((prev) => prev.slice(0, -1));
+                      setKeypadUnlockError(null);
+                    }}
+                    aria-label="Backspace password"
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 flex items-center justify-center"
+                  >
+                    <Delete className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeypadUnlockPassword('');
+                      setKeypadUnlockError(null);
+                    }}
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 text-[11px]"
+                  >
+                    CLR
+                  </button>
+                </div>
+              </div>
+
+              {keypadUnlockError && (
+                <div className="p-2.5 bg-red-50 border border-red-300 rounded text-red-800 font-medium">
+                  {keypadUnlockError}
+                </div>
+              )}
+
+              <div className="pt-1 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={keypadUnlocking}
+                  onClick={() => {
+                    setKeypadUnlockPromptOpen(false);
+                    setKeypadUnlockPassword('');
+                    setKeypadUnlockError(null);
+                  }}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={keypadUnlocking || !keypadUnlockPassword.trim()}
+                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] border border-[#003380] rounded disabled:opacity-40"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>{keypadUnlocking ? 'Verifying...' : 'Authorize & Unlock'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

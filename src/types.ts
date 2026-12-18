@@ -333,7 +333,7 @@ export interface InventoryLot {
   id: string;
   lotCode: string;
   materialId: string;
-  supplierName: string;
+  supplierName?: string;
   coaNumber: string;
   receivedDate: string;
   expiryDate: string;
@@ -588,8 +588,36 @@ export interface StockMovement {
 
 export type WeightDisplayUnit = 'kg' | 'g';
 
+export type TouchscreenResolutionPreset =
+  | 'auto'
+  | '800x600'
+  | '1024x768'
+  | '1280x800'
+  | '1366x768'
+  | '1920x1080'
+  | '1080x1920'
+  | 'custom';
+
+export type TouchscreenFitMode = 'responsive' | 'fit' | 'scroll';
+export type TouchscreenDensity = 'compact' | 'standard' | 'glove';
+export type TouchscreenReadoutSize = 'compact' | 'standard' | 'large';
+
+export interface TouchscreenUiSettings {
+  resolutionPreset: TouchscreenResolutionPreset;
+  customWidthPx: number;
+  customHeightPx: number;
+  fitMode: TouchscreenFitMode;
+  uiScalePct: number;
+  density: TouchscreenDensity;
+  readoutSize: TouchscreenReadoutSize;
+  showRadialGauge: boolean;
+  compactHeader: boolean;
+  highContrast: boolean;
+}
+
 export interface SystemSettings {
   weightUnit: WeightDisplayUnit;
+  touchscreenSettings?: TouchscreenUiSettings;
   updatedBy?: string;
   updatedAt?: string;
 }

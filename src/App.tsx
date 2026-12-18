@@ -17,6 +17,7 @@ import {
   Play,
   Scale,
   Shield,
+  Sliders,
   Tablet,
   UserCheck,
   X
@@ -37,10 +38,12 @@ import { ProductionReportView } from './components/ProductionReportView';
 import { RecipesView } from './components/RecipesView';
 import { ScalesView } from './components/ScalesView';
 import { TerminalLoginScreen } from './components/TerminalLoginScreen';
+import { TouchscreenSettingsView } from './components/TouchscreenSettingsView';
 import { UserAccessModal } from './components/UserAccessModal';
 import type {
   InterfaceMode,
   ManufacturingDatabase,
+  TouchscreenUiSettings,
   WeightDisplayUnit,
   WorkstationUser
 } from './types';
@@ -51,6 +54,12 @@ import {
   hasPermission,
   ROLE_LEVELS
 } from './utils/permissions';
+import {
+  loadLocalTouchscreenSettings,
+  normalizeTouchscreenSettings,
+  resolveTouchscreenDimensions,
+  saveLocalTouchscreenSettings
+} from './utils/touchscreenSettings';
 
 type WorkspaceTab =
   | 'overview'
@@ -60,7 +69,8 @@ type WorkspaceTab =
   | 'inventory'
   | 'scales'
   | 'compliance'
-  | 'reports';
+  | 'reports'
+  | 'settings';
 
 const PC_SIDEBAR_GROUPS: {
   label: string;
@@ -88,6 +98,10 @@ const PC_SIDEBAR_GROUPS: {
       { id: 'compliance', icon: FileCheck2, labelKey: 'compliance' },
       { id: 'batches', icon: Scale, labelKey: 'batches' }
     ]
+  },
+  {
+    label: 'System & Display',
+    items: [{ id: 'settings', icon: Sliders, labelKey: 'settings' }]
   }
 ];
 
@@ -96,7 +110,8 @@ const PC_HEADER_NAV: WorkspaceTab[] = [
   'jobOrders',
   'reports',
   'inventory',
-  'scales'
+  'scales',
+  'settings'
 ];
 
 export default function App() {
@@ -124,8 +139,20 @@ export default function App() {
   const [db, setDb] = useState<ManufacturingDatabase | null>(null);
   const [loading, setLoading] = useState(false);
   const [unitUpdating, setUnitUpdating] = useState(false);
+  const [localTouchOverride, setLocalTouchOverride] = useState<TouchscreenUiSettings | null>(() =>
+    loadLocalTouchscreenSettings()
+  );
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const changeLang = (next: TerminalLang) => {
     setLang(next);
@@ -349,6 +376,22 @@ export default function App() {
     }
   };
 
+  const handleSaveTouchscreenSettings = async (
+    nextSettings: TouchscreenUiSettings,
+    saveLocalOnly = false
+  ) => {
+    const normalized = normalizeTouchscreenSettings(nextSettings);
+    saveLocalTouchscreenSettings(normalized);
+    if (saveLocalOnly) {
+      setLocalTouchOverride(normalized);
+      return;
+    }
+    const updated = await api.updateSystemSettings({ touchscreenSettings: normalized });
+    setLocalTouchOverride(null);
+    setDb((prev) => (prev ? { ...prev, systemSettings: updated } : prev));
+    await loadState();
+  };
+
   if (!firebaseReady) {
     return (
       <div className="min-h-screen bg-[#F4F6FA] text-slate-900 flex items-center justify-center p-6">
@@ -451,13 +494,51 @@ export default function App() {
   const canAdminUsers = hasPermission(activeUser, 'action:userAdmin');
   const isMasterAdmin = activeUser.role === 'Administrator';
   const weightUnit: WeightDisplayUnit = db?.systemSettings?.weightUnit ?? 'kg';
+  const activeTouchSettings = normalizeTouchscreenSettings(
+    localTouchOverride ?? db?.systemSettings?.touchscreenSettings
+  );
+  const touchDimensions = resolveTouchscreenDimensions(activeTouchSettings);
   const t = HUD_TEXT[lang];
   const isTouchscreenMode = interfaceMode === 'touchscreen' || !userCanPc;
+  const touchCompactHeader = isTouchscreenMode && activeTouchSettings.compactHeader;
+  const touchZoomRatio = activeTouchSettings.uiScalePct / 100;
+  const touchEffectiveZoom =
+    !isTouchscreenMode
+      ? 1
+      : activeTouchSettings.fitMode === 'fit' && touchDimensions
+      ? Math.max(0.35, Math.min(2, (viewportWidth / touchDimensions.width) * touchZoomRatio))
+      : touchZoomRatio;
+  const touchFrameStyle: React.CSSProperties | undefined = !isTouchscreenMode
+    ? undefined
+    : touchDimensions &&
+      (activeTouchSettings.fitMode === 'fit' || activeTouchSettings.fitMode === 'scroll')
+    ? {
+        width: `${touchDimensions.width}px`,
+        minHeight: `${touchDimensions.height}px`,
+        zoom: touchEffectiveZoom,
+        margin: '0 auto'
+      }
+    : {
+        zoom: touchEffectiveZoom
+      };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F6FA] text-slate-900">
+    <div
+      className={`min-h-screen flex flex-col bg-[#F4F6FA] text-slate-900 ${
+        isTouchscreenMode ? 'touchscreen-viewport overflow-x-auto' : ''
+      }`}
+      data-touch-density={isTouchscreenMode ? activeTouchSettings.density : undefined}
+      data-touch-contrast={
+        isTouchscreenMode ? (activeTouchSettings.highContrast ? 'high' : 'standard') : undefined
+      }
+    >
+      <div className="min-h-screen flex flex-col w-full" style={touchFrameStyle}>
       {/* Top 3-Zone Bar */}
-      <header className="no-print h-16 px-4 sm:px-6 lg:px-8 border-b-2 border-[#003380] bg-[#0047B3] text-white flex items-center justify-between gap-8 shadow-sm">
+      <header
+        className={`no-print border-b-2 border-[#003380] bg-[#0047B3] text-white flex items-center justify-between gap-8 shadow-sm ${
+          touchCompactHeader ? 'h-12 px-3 sm:px-5' : 'h-16 px-4 sm:px-6 lg:px-8'
+        }`}
+      >
         {/* Zone 1: Single-line Brand Title */}
         <div className="flex items-center gap-3 shrink-0">
           {!isTouchscreenMode && (
@@ -492,12 +573,6 @@ export default function App() {
             </span>
             <span className="text-blue-200 whitespace-nowrap shrink-0">
               2. Scale Weighing
-            </span>
-            <span className="text-blue-200 whitespace-nowrap shrink-0">
-              3. Recipe SOP
-            </span>
-            <span className="text-blue-200 whitespace-nowrap shrink-0">
-              4. Collation &amp; Yield
             </span>
           </nav>
         ) : (
@@ -608,7 +683,18 @@ export default function App() {
       )}
 
       {/* Main Workspace */}
-      <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-5">
+      <main
+        className={`flex-1 w-full mx-auto ${
+          isTouchscreenMode
+            ? touchDimensions &&
+              (activeTouchSettings.fitMode === 'fit' ||
+                activeTouchSettings.fitMode === 'scroll' ||
+                touchDimensions.width > 1440)
+              ? 'max-w-none'
+              : 'max-w-[1440px]'
+            : 'max-w-[1440px]'
+        } ${touchCompactHeader ? 'p-2.5 sm:p-4 space-y-3' : 'p-4 sm:p-6 space-y-5'}`}
+      >
         {/* Session, Interface Mode Switcher & Operator Context Bar */}
         {(() => {
           const rawTitle = isTouchscreenMode ? t.titles.batches : t.titles[activeTab];
@@ -621,7 +707,11 @@ export default function App() {
               : t.interfaces.pcDesc;
 
           return (
-            <section className="no-print border border-slate-300 bg-white px-4 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <section
+              className={`no-print border border-slate-300 bg-white flex flex-col xl:flex-row xl:items-center justify-between gap-3 ${
+                touchCompactHeader ? 'px-3 py-2' : 'px-4 py-3'
+              }`}
+            >
               {/* Left: Page Title & Role Context */}
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
@@ -795,6 +885,7 @@ export default function App() {
             db={db}
             activeUser={activeUser}
             interfaceMode="touchscreen"
+            touchSettings={activeTouchSettings}
             onRequestSwitchUser={(badge) => void handleLockTerminal(badge)}
             initialSelectedBatchId={selectedBatchId}
             newBatchPreset={newBatchPreset}
@@ -937,10 +1028,20 @@ export default function App() {
                   onOpenComplianceBmr={(batchId) => handleNavigate('compliance', batchId)}
                 />
               )}
+              {activeTab === 'settings' && (
+                <TouchscreenSettingsView
+                  db={db}
+                  activeUser={activeUser}
+                  currentSettings={activeTouchSettings}
+                  onSaveSettings={handleSaveTouchscreenSettings}
+                  onLaunchTouchscreen={() => handleSwitchInterface('touchscreen')}
+                />
+              )}
             </div>
           </div>
         )}
       </main>
+      </div>
 
       {showUserAdminModal && db && (
         <UserAccessModal

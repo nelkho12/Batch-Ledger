@@ -19,6 +19,7 @@ import type {
 } from '../src/types.ts';
 import { createSeedDatabase } from './seed.ts';
 import { getPermissionLabels, ROLE_LEVELS, sanitizePermissionKeys } from '../src/utils/permissions.ts';
+import { normalizeTouchscreenSettings } from '../src/utils/touchscreenSettings.ts';
 import {
   getActiveUserDb,
   markCloudDirtyIfActive,
@@ -477,8 +478,18 @@ export function loadDatabase(): ManufacturingDatabase {
     !parsed.systemSettings ||
     (parsed.systemSettings.weightUnit !== 'kg' && parsed.systemSettings.weightUnit !== 'g')
   ) {
-    parsed.systemSettings = { weightUnit: 'kg' };
+    parsed.systemSettings = {
+      weightUnit: 'kg',
+      touchscreenSettings: normalizeTouchscreenSettings(undefined)
+    };
     changed = true;
+  } else if (!parsed.systemSettings.touchscreenSettings) {
+    parsed.systemSettings.touchscreenSettings = normalizeTouchscreenSettings(undefined);
+    changed = true;
+  } else {
+    parsed.systemSettings.touchscreenSettings = normalizeTouchscreenSettings(
+      parsed.systemSettings.touchscreenSettings
+    );
   }
 
   const db = parsed as ManufacturingDatabase;

@@ -17,6 +17,7 @@ import { api } from '../api/client';
 import type {
   ManufacturingDatabase,
   ScaleDevice,
+  TouchscreenUiSettings,
   WeightDisplayUnit,
   WorkstationUser
 } from '../types';
@@ -37,6 +38,7 @@ interface ScaleWeightIndicatorProps {
   variant?: 'full' | 'compact';
   onOpenFullTerminal?: () => void;
   statusBanner?: string;
+  touchSettings?: TouchscreenUiSettings;
 }
 
 const DEFAULT_FALLBACK_SCALE: ScaleDevice = {
@@ -262,8 +264,11 @@ export function ScaleWeightIndicator({
   onOpenLabel,
   variant = 'full',
   onOpenFullTerminal,
-  statusBanner
+  statusBanner,
+  touchSettings
 }: ScaleWeightIndicatorProps) {
+  const showRadialGauge = touchSettings ? touchSettings.showRadialGauge : true;
+  const readoutSize = touchSettings?.readoutSize ?? 'standard';
   const weightUnit: WeightDisplayUnit = db.systemSettings?.weightUnit ?? 'kg';
   const canWeigh = hasPermission(activeUser, 'action:weigh');
 
@@ -833,7 +838,7 @@ export function ScaleWeightIndicator({
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
             {/* Left: IND890-Style Digital Weight Readout */}
             <div
-              className={`xl:col-span-7 h-full border-2 p-5 flex flex-col justify-between gap-4 transition-colors ${
+              className={`${showRadialGauge ? 'xl:col-span-7' : 'xl:col-span-12'} h-full border-2 p-5 flex flex-col justify-between gap-4 transition-colors ${
                 isOverload || isOverdose
                   ? 'blink-overdose-panel'
                   : isUnderdose
@@ -880,7 +885,13 @@ export function ScaleWeightIndicator({
                   </div>
 
                   <div
-                    className={`pt-1 font-mono tabular-nums text-6xl sm:text-7xl xl:text-[5.25rem] font-bold tracking-tight leading-none whitespace-nowrap ${
+                    className={`pt-1 font-mono tabular-nums font-bold tracking-tight leading-none whitespace-nowrap ${
+                      readoutSize === 'compact'
+                        ? 'text-4xl sm:text-5xl xl:text-6xl'
+                        : readoutSize === 'large'
+                        ? 'text-6xl sm:text-8xl xl:text-[6.25rem]'
+                        : 'text-6xl sm:text-7xl xl:text-[5.25rem]'
+                    } ${
                       isOverload || isOverdose
                         ? 'text-red-600'
                         : inTolerance
@@ -891,7 +902,13 @@ export function ScaleWeightIndicator({
                     }`}
                   >
                     {formatWeightNumber(netScaleKg, weightUnit, decimals)}{' '}
-                    <span className="text-3xl sm:text-4xl xl:text-5xl font-semibold text-slate-500">
+                    <span
+                      className={`font-semibold text-slate-500 ${
+                        readoutSize === 'compact'
+                          ? 'text-xl sm:text-2xl xl:text-3xl'
+                          : 'text-3xl sm:text-4xl xl:text-5xl'
+                      }`}
+                    >
                       {weightUnit}
                     </span>
                   </div>
@@ -1028,39 +1045,41 @@ export function ScaleWeightIndicator({
             </div>
 
             {/* Right: Radial Dial + Check-Weigh Target Control */}
-            <div className="xl:col-span-5 flex flex-col gap-3">
-              {checkWeighEnabled && targetKg > 0 ? (
-                <RadialTargetGauge
-                  targetKg={targetKg}
-                  actualKg={netScaleKg}
-                  lowerLimitKg={lowerLimitKg}
-                  upperLimitKg={upperLimitKg}
-                  tolerancePct={tolerancePct}
-                  inTolerance={inTolerance}
-                  isOverdose={isOverdose}
-                  isUnderdose={isUnderdose}
-                  overdoseAlarm={isOverdose}
-                  underdoseAlarm={isUnderdose}
-                  sku="CHECK"
-                  materialName="Check-Weigh Target"
-                  stage="Standalone Scale"
-                  scaleCategory={activeScale.category}
-                  weightUnit={weightUnit}
-                />
-              ) : (
-                <RadialCapacityGauge
-                  netKg={netScaleKg}
-                  grossKg={displayedGrossKg}
-                  tareKg={displayedTareKg}
-                  maxKg={scaleMaxKg}
-                  readabilityKg={activeScale.readabilityKg}
-                  scaleName={activeScale.name}
-                  scaleCategory={activeScale.category}
-                  weightUnit={weightUnit}
-                  isOverload={isOverload}
-                />
-              )}
-            </div>
+            {showRadialGauge && (
+              <div className="xl:col-span-5 flex flex-col gap-3">
+                {checkWeighEnabled && targetKg > 0 ? (
+                  <RadialTargetGauge
+                    targetKg={targetKg}
+                    actualKg={netScaleKg}
+                    lowerLimitKg={lowerLimitKg}
+                    upperLimitKg={upperLimitKg}
+                    tolerancePct={tolerancePct}
+                    inTolerance={inTolerance}
+                    isOverdose={isOverdose}
+                    isUnderdose={isUnderdose}
+                    overdoseAlarm={isOverdose}
+                    underdoseAlarm={isUnderdose}
+                    sku="CHECK"
+                    materialName="Check-Weigh Target"
+                    stage="Standalone Scale"
+                    scaleCategory={activeScale.category}
+                    weightUnit={weightUnit}
+                  />
+                ) : (
+                  <RadialCapacityGauge
+                    netKg={netScaleKg}
+                    grossKg={displayedGrossKg}
+                    tareKg={displayedTareKg}
+                    maxKg={scaleMaxKg}
+                    readabilityKg={activeScale.readabilityKg}
+                    scaleName={activeScale.name}
+                    scaleCategory={activeScale.category}
+                    weightUnit={weightUnit}
+                    isOverload={isOverload}
+                  />
+                )}
+              </div>
+            )}
           </div>
 
           {/* Primary Scale Indicator Function Keys */}

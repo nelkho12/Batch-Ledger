@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Printer, Search, Upload } from 'lucide-react';
+import { Download, FileDown, Printer, Search, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   Allergen,
@@ -17,6 +17,12 @@ import {
   formatWeightNumber,
   kgToDisplay
 } from '../utils/calculations';
+import {
+  parseJobOrdersCsv,
+  parseLotsCsv,
+  parseMaterialsCsv
+} from '../utils/csvImport';
+import { exportBmrPdf, exportCoaPdf } from '../utils/pdfExport';
 import { hasPermission } from '../utils/permissions';
 import { StatusLabel } from './StatusLabel';
 
@@ -53,26 +59,18 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
   const [auditSearch, setAuditSearch] = useState('');
   const [auditOperator, setAuditOperator] = useState('All');
   const [auditDate, setAuditDate] = useState('');
-  const [importKind, setImportKind] = useState<'materials' | 'jobOrders'>('jobOrders');
+  const [importKind, setImportKind] = useState<'materials' | 'lots' | 'jobOrders'>('jobOrders');
+  const [importFormat, setImportFormat] = useState<'json' | 'csv'>('csv');
   const [importPayload, setImportPayload] = useState(
-    JSON.stringify(
-      [
-        {
-          recipeCode: 'FRM-BAR-014',
-          customerOrOrderRef: 'ERP-SAP-77190 (Whole Foods West)',
-          targetTotalQtyKg: 500,
-          batchSizeLimitKg: 250,
-          productionLine: 'Station 01 - Micro & Bench Scales'
-        }
-      ],
-      null,
-      2
-    )
+    'Recipe Code,Order Ref,Target Qty (kg),Batch Size Limit (kg),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales'
   );
+  const [importFileName, setImportFileName] = useState('');
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [xmlExportError, setXmlExportError] = useState<string | null>(null);
+  const [pdfExportError, setPdfExportError] = useState<string | null>(null);
+  const [bmrDocMode, setBmrDocMode] = useState<'bmr' | 'coa'>('bmr');
 
   // Paginated Audit Trail & Batches state
   const [extraAuditEntries, setExtraAuditEntries] = useState<AuditTrailEntry[]>([]);
@@ -312,14 +310,51 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
         'Revision',
         'Material Code',
         'Ingredient',
-        'Supplier Lot',
-        'Supplier COA',
+        'Raw Lot',
+        'COA Number',
         `Target ${weightUnit}`,
         `Actual ${weightUnit}`,
         'Status'
       ],
       rows
     );
+  };
+
+  const selectedCoaNutrition = useMemo(() => {
+    if (!selectedRecipe || !selectedBatch) return null;
+    return computeRecipeMetrics(
+      selectedRecipe,
+      db.materials,
+      db.lots,
+      selectedBatch.targetBatchSizeKg
+    ).nutrition;
+  }, [selectedRecipe, selectedBatch, db.materials, db.lots]);
+
+  const handleExportPdf = (kind: 'bmr' | 'coa') => {
+    if (!selectedBatch) return;
+    setPdfExportError(null);
+    try {
+      const options = {
+        batch: selectedBatch,
+        recipe: selectedRecipe,
+        materials: db.materials,
+        lots: db.lots,
+        weightUnit,
+        exportedBy: activeUser.name,
+        maskProprietaryFormula: Boolean(
+          selectedRecipe?.confidential && activeUser.role === 'Weighing Operator'
+        )
+      };
+      if (kind === 'bmr') {
+        exportBmrPdf(options);
+      } else {
+        exportCoaPdf(options);
+      }
+    } catch (err) {
+      setPdfExportError(
+        err instanceof Error ? err.message : `Failed to generate ${kind.toUpperCase()} PDF.`
+      );
+    }
   };
 
   return (
@@ -364,6 +399,30 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                 </option>
               ))}
             </select>
+            <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+              <button
+                type="button"
+                onClick={() => setBmrDocMode('bmr')}
+                className={`touch-key px-2.5 py-1.5 text-xs font-semibold rounded whitespace-nowrap transition-colors ${
+                  bmrDocMode === 'bmr'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                BMR View
+              </button>
+              <button
+                type="button"
+                onClick={() => setBmrDocMode('coa')}
+                className={`touch-key px-2.5 py-1.5 text-xs font-semibold rounded whitespace-nowrap transition-colors ${
+                  bmrDocMode === 'coa'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                CoA View
+              </button>
+            </div>
             {batchesHasMore && (
               <button
                 type="button"
@@ -375,29 +434,53 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
               </button>
             )}
             {canExportCompliance && (
-              <button
-                type="button"
-                onClick={exportBmrCsv}
-                className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-300 hover:bg-slate-200 rounded whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Export CSV</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={exportBmrCsv}
+                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-300 hover:bg-slate-200 rounded whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportPdf('bmr')}
+                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003380] rounded whitespace-nowrap shrink-0"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>Download BMR (PDF)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportPdf('coa')}
+                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/35 hover:bg-blue-100 rounded whitespace-nowrap shrink-0"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>Download CoA (PDF)</span>
+                </button>
+              </>
             )}
             <button
               type="button"
               onClick={() => window.print()}
-              className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003380] rounded whitespace-nowrap"
+              className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap shrink-0"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>Print BMR / COA</span>
+              <span>Print</span>
             </button>
           </div>
         )}
       </div>
 
+      {subTab === 'bmr' && pdfExportError && (
+        <div className="no-print p-3 border border-red-300 bg-red-50 text-xs text-red-800 rounded max-w-5xl mx-auto">
+          {pdfExportError}
+        </div>
+      )}
+
       {/* Sub-view 1: Printable Paper BMR Sheet */}
-      {subTab === 'bmr' && selectedBatch && (
+      {subTab === 'bmr' && selectedBatch && bmrDocMode === 'bmr' && (
         <article className="print-only-full border border-slate-300 bg-white text-slate-900 p-8 max-w-5xl mx-auto space-y-8">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-6 border-b border-slate-300">
             <div>
@@ -485,7 +568,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                   <th className="py-2 px-3">Material Code</th>
                   <th className="py-2 px-3">Ingredient</th>
                   <th className="py-2 px-3">Raw Lot Code</th>
-                  <th className="py-2 px-3">Supplier COA #</th>
+                  <th className="py-2 px-3">COA #</th>
                   <th className="py-2 px-3 text-right">Target ({weightUnit})</th>
                   <th className="py-2 px-3 text-right">Actual ({weightUnit})</th>
                   <th className="py-2 px-3 text-right">Verified</th>
@@ -673,6 +756,211 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
         </article>
       )}
 
+      {/* Sub-view 1B: Certificate of Analysis (CoA) Preview */}
+      {subTab === 'bmr' && selectedBatch && bmrDocMode === 'coa' && (
+        <article className="print-only-full border border-slate-300 bg-white text-slate-900 p-8 max-w-5xl mx-auto space-y-8">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-6 border-b border-slate-300">
+            <div>
+              <div className="text-xs font-mono text-slate-500">
+                BATCHLEDGER QUALITY ASSURANCE · CERTIFICATE OF ANALYSIS
+              </div>
+              <h1 className="mt-1 text-2xl font-display font-bold text-slate-900">
+                Certificate of Analysis (CoA)
+              </h1>
+              <p className="mt-1 text-sm text-slate-600">
+                {selectedBatch.recipeName} ({selectedBatch.recipeCode} · {selectedBatch.recipeRevision})
+              </p>
+            </div>
+            <div className="text-left sm:text-right text-xs font-mono space-y-1">
+              <div>
+                <span className="text-slate-500">Finished Lot: </span>
+                <span className="font-semibold text-slate-900">{selectedBatch.finishedLotCode}</span>
+              </div>
+              <div>
+                <span className="text-slate-500">Batch Ref: </span>
+                <span className="font-semibold text-slate-900">{selectedBatch.batchNumber}</span>
+              </div>
+              <div className="pt-1 font-semibold text-slate-800">{selectedBatch.status}</div>
+            </div>
+          </div>
+
+          {selectedBatch.status !== 'Released' && (
+            <div className="p-3 border border-amber-300 bg-amber-50 text-xs text-amber-900 rounded">
+              Preliminary Certificate: Batch disposition is currently{' '}
+              <span className="font-semibold">{selectedBatch.status}</span>. Formal QA release sign-off is required prior to shipment.
+            </div>
+          )}
+
+          <dl className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs pb-6 border-b border-slate-200">
+            <div>
+              <dt className="text-slate-500">Manufacture Date</dt>
+              <dd className="font-mono font-medium text-slate-900 mt-1">
+                {selectedBatch.completedAt ? selectedBatch.completedAt.slice(0, 10) : selectedBatch.plannedDate}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-slate-500">Best By / Expiry Date</dt>
+              <dd className="font-mono font-medium text-slate-900 mt-1">
+                {selectedBatch.expiryDate ?? 'Pending completion'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-slate-500">Shelf Life &amp; Storage</dt>
+              <dd className="font-medium text-slate-900 mt-1">
+                {selectedRecipe
+                  ? `${selectedRecipe.shelfLifeDays} days · ${selectedRecipe.storageInstructions}`
+                  : 'Per Master Specification'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-slate-500">Allergens Declared</dt>
+              <dd className="font-semibold text-slate-900 mt-1">
+                {selectedBatch.allergensDeclared.length > 0
+                  ? selectedBatch.allergensDeclared.join(', ')
+                  : 'None (Top-9 Allergen Free)'}
+              </dd>
+            </div>
+          </dl>
+
+          <div className="space-y-3">
+            <h2 className="text-sm font-semibold text-slate-900">
+              1. Release Specifications &amp; Critical Control Point (CCP) Results
+            </h2>
+            <table className="w-full text-left border-collapse border border-slate-200 text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <th className="py-2 px-3">Parameter / Test</th>
+                  <th className="py-2 px-3">Specification / Limit</th>
+                  <th className="py-2 px-3">Observed Result</th>
+                  <th className="py-2 px-3">Disposition</th>
+                  <th className="py-2 px-3">Verified By</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                <tr>
+                  <td className="py-2 px-3 font-medium text-slate-900">Batch Mass Balance &amp; Yield</td>
+                  <td className="py-2 px-3 font-mono text-slate-600">
+                    Target {formatKg(selectedBatch.targetBatchSizeKg, 2, weightUnit)}
+                    {selectedRecipe ? ` (${selectedRecipe.expectedYieldPct}%)` : ''}
+                  </td>
+                  <td className="py-2 px-3 font-mono text-slate-900">
+                    {selectedBatch.actualYieldKg !== undefined
+                      ? formatKg(selectedBatch.actualYieldKg, 2, weightUnit)
+                      : 'In Progress'}
+                  </td>
+                  <td className="py-2 px-3 font-medium text-emerald-700">
+                    {selectedBatch.actualYieldKg !== undefined ? 'PASS' : 'PENDING'}
+                  </td>
+                  <td className="py-2 px-3 text-slate-600">{selectedBatch.leadOperator}</td>
+                </tr>
+                <tr>
+                  <td className="py-2 px-3 font-medium text-slate-900">Pre-Op Sanitation Clearance</td>
+                  <td className="py-2 px-3 font-mono text-slate-600">Station cleaned &amp; inspected</td>
+                  <td className="py-2 px-3 font-mono text-slate-900">
+                    {selectedBatch.preOpSanitationPassed ? 'Station Cleared' : 'Pending'}
+                  </td>
+                  <td className="py-2 px-3 font-medium text-emerald-700">
+                    {selectedBatch.preOpSanitationPassed ? 'PASS' : 'PENDING'}
+                  </td>
+                  <td className="py-2 px-3 text-slate-600">{selectedBatch.leadOperator}</td>
+                </tr>
+                <tr>
+                  <td className="py-2 px-3 font-medium text-slate-900">Allergen Changeover Swab</td>
+                  <td className="py-2 px-3 font-mono text-slate-600">ATP / Protein Negative</td>
+                  <td className="py-2 px-3 font-mono text-slate-900">
+                    {selectedBatch.allergenCleanVerified ? 'Negative / Verified' : 'Pending'}
+                  </td>
+                  <td className="py-2 px-3 font-medium text-emerald-700">
+                    {selectedBatch.allergenCleanVerified ? 'PASS' : 'PENDING'}
+                  </td>
+                  <td className="py-2 px-3 text-slate-600">{selectedBatch.leadOperator}</td>
+                </tr>
+                {selectedBatch.ccpLogs.map((log) => (
+                  <tr key={log.ccpId}>
+                    <td className="py-2 px-3 font-medium text-slate-900">CCP: {log.stepName}</td>
+                    <td className="py-2 px-3 font-mono text-slate-600">{log.criticalLimit}</td>
+                    <td className="py-2 px-3 font-mono text-slate-900">{log.actualReading}</td>
+                    <td className="py-2 px-3 font-medium">
+                      {log.passed ? (
+                        <span className="text-emerald-700">PASS</span>
+                      ) : (
+                        <span className="text-red-700">FAIL</span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 text-slate-600">
+                      {log.checkedBy} · {log.checkedAt.slice(0, 16).replace('T', ' ')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {selectedCoaNutrition && (
+            <div className="space-y-3">
+              <h2 className="text-sm font-semibold text-slate-900">
+                2. Calculated Nutritional Composition (per 100g Theoretical)
+              </h2>
+              <table className="w-full text-center border-collapse border border-slate-200 text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2 px-3">Energy (kcal)</th>
+                    <th className="py-2 px-3">Protein (g)</th>
+                    <th className="py-2 px-3">Total Fat (g)</th>
+                    <th className="py-2 px-3">Carbohydrate (g)</th>
+                    <th className="py-2 px-3">Total Sugars (g)</th>
+                    <th className="py-2 px-3">Sodium (mg)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="font-mono tabular-nums text-slate-900">
+                    <td className="py-2 px-3">{selectedCoaNutrition.calories.toFixed(1)}</td>
+                    <td className="py-2 px-3">{selectedCoaNutrition.proteinG.toFixed(2)}</td>
+                    <td className="py-2 px-3">{selectedCoaNutrition.fatG.toFixed(2)}</td>
+                    <td className="py-2 px-3">{selectedCoaNutrition.carbsG.toFixed(2)}</td>
+                    <td className="py-2 px-3">{selectedCoaNutrition.sugarG.toFixed(2)}</td>
+                    <td className="py-2 px-3">{selectedCoaNutrition.sodiumMg.toFixed(1)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="pt-6 border-t border-slate-300 grid grid-cols-1 sm:grid-cols-3 gap-6 text-xs">
+            <div>
+              <div className="text-slate-500">QA Release Officer</div>
+              <div className="mt-1 font-semibold text-slate-900">
+                {selectedBatch.qaReleaseBy ?? 'Pending QA Review'}
+              </div>
+              <div className="text-slate-500 font-mono mt-0.5">
+                {selectedBatch.qaReleaseAt
+                  ? selectedBatch.qaReleaseAt.slice(0, 19).replace('T', ' ')
+                  : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Regulated Second Signature</div>
+              <div className="mt-1 font-semibold text-slate-900">
+                {selectedBatch.secondSignature
+                  ? `${selectedBatch.secondSignature.signedBy} (${selectedBatch.secondSignature.role})`
+                  : 'Not required / Pending'}
+              </div>
+              <div className="text-slate-500 font-mono mt-0.5">
+                {selectedBatch.secondSignature
+                  ? `${selectedBatch.secondSignature.reason} · ${selectedBatch.secondSignature.signedAt.slice(0, 19).replace('T', ' ')}`
+                  : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">QA Disposition Notes</div>
+              <div className="mt-1 text-slate-800">
+                {selectedBatch.qaReleaseNotes ?? 'Awaiting final batch release sign-off.'}
+              </div>
+            </div>
+          </div>
+        </article>
+      )}
+
       {/* Sub-view 2: Recall Traceability */}
       {subTab === 'traceability' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -682,7 +970,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                 Forward Recall Trace (Raw Lot Lookup)
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Select any supplier lot to trace all affected production batches
+                Select any raw material lot to trace all affected production batches
               </p>
               <div className="mt-3 relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
@@ -714,7 +1002,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                       </div>
                       <div className="mt-1 text-slate-900 font-medium">{mat?.name}</div>
                       <div className="mt-0.5 text-slate-600 font-mono">
-                        {lot.coaNumber} · {lot.supplierName}
+                        {lot.coaNumber} · {lot.storageZone}
                       </div>
                     </button>
                   </li>
@@ -735,7 +1023,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                       {selectedLot.lotCode} — {selectedLotMaterial?.name}
                     </h3>
                     <p className="mt-1 text-xs text-slate-600">
-                      Supplier: {selectedLot.supplierName} · Received {selectedLot.receivedDate} ·
+                      Zone: {selectedLot.storageZone} · Received {selectedLot.receivedDate} ·
                       Expires {selectedLot.expiryDate}
                     </p>
                   </div>
@@ -747,7 +1035,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                           `Recall-Trace-${selectedLot.lotCode}.csv`,
                           [
                             'Source Lot',
-                            'Supplier COA',
+                            'COA Number',
                             'Batch #',
                             'Finished Lot',
                             'Product',
@@ -1149,52 +1437,158 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-display font-semibold text-slate-900">
-                  Import ERP / MES Master Data or Job Orders
+                  Import ERP / MES Master Data, Lots, or Job Orders
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Paste structured JSON records from SAP / Dynamics / ERP to ingest job orders or raw materials
+                  Upload CSV files or paste structured CSV / JSON records to ingest job orders, raw materials, or lots
                 </p>
               </div>
-              <select
-                value={importKind}
-                onChange={(e) => {
-                  const kind = e.target.value as 'materials' | 'jobOrders';
-                  setImportKind(kind);
-                  setImportPayload(
-                    kind === 'jobOrders'
-                      ? JSON.stringify(
-                          [
-                            {
-                              recipeCode: 'FRM-BAR-014',
-                              customerOrOrderRef: 'ERP-SAP-77190 (Whole Foods West)',
-                              targetTotalQtyKg: 500,
-                              batchSizeLimitKg: 250,
-                              productionLine: 'Station 01 - Micro & Bench Scales'
-                            }
-                          ],
-                          null,
-                          2
-                        )
-                      : JSON.stringify(
-                          [
-                            {
-                              sku: 'RM-7010',
-                              name: 'Organic Coconut Sugar',
-                              defaultUnitCostPerKg: 5.4,
-                              reorderPointKg: 60,
-                              activeContentPct: 100
-                            }
-                          ],
-                          null,
-                          2
-                        )
-                  );
-                }}
-                className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
-              >
-                <option value="jobOrders">Job Orders (JSON)</option>
-                <option value="materials">Raw Materials (JSON)</option>
-              </select>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+                  {(['csv', 'json'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => {
+                        setImportFormat(fmt);
+                        setImportFileName('');
+                        setImportError(null);
+                        setImportStatus(null);
+                        if (fmt === 'csv') {
+                          setImportPayload(
+                            importKind === 'jobOrders'
+                              ? `Recipe Code,Order Ref,Target Qty (${weightUnit}),Batch Size Limit (${weightUnit}),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales`
+                              : importKind === 'lots'
+                              ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
+                              : `SKU,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
+                          );
+                        } else {
+                          setImportPayload(
+                            importKind === 'jobOrders'
+                              ? JSON.stringify(
+                                  [
+                                    {
+                                      recipeCode: 'FRM-BAR-014',
+                                      customerOrOrderRef: 'ERP-SAP-77190 (Whole Foods West)',
+                                      targetTotalQtyKg: 500,
+                                      batchSizeLimitKg: 250,
+                                      productionLine: 'Station 01 - Micro & Bench Scales'
+                                    }
+                                  ],
+                                  null,
+                                  2
+                                )
+                              : importKind === 'lots'
+                              ? JSON.stringify(
+                                  [
+                                    {
+                                      lotCode: 'LOT-1001-01',
+                                      sku: 'RM-1001',
+                                      coaNumber: 'COA-9001',
+                                      qaStatus: 'Quarantine',
+                                      qtyInitialKg: 50,
+                                      expiryDate: '2027-12-31',
+                                      storageZone: 'Receiving Bay R-01'
+                                    }
+                                  ],
+                                  null,
+                                  2
+                                )
+                              : JSON.stringify(
+                                  [
+                                    {
+                                      sku: 'RM-7010',
+                                      name: 'Organic Coconut Sugar',
+                                      reorderPointKg: 60,
+                                      activeContentPct: 100
+                                    }
+                                  ],
+                                  null,
+                                  2
+                                )
+                          );
+                        }
+                      }}
+                      className={`touch-key px-2.5 py-1 text-xs font-semibold rounded uppercase ${
+                        importFormat === fmt
+                          ? 'bg-[#0047B3] text-white'
+                          : 'text-slate-700 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      {fmt}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  value={importKind}
+                  onChange={(e) => {
+                    const kind = e.target.value as 'materials' | 'lots' | 'jobOrders';
+                    setImportKind(kind);
+                    setImportFileName('');
+                    setImportError(null);
+                    setImportStatus(null);
+                    if (importFormat === 'csv') {
+                      setImportPayload(
+                        kind === 'jobOrders'
+                          ? `Recipe Code,Order Ref,Target Qty (${weightUnit}),Batch Size Limit (${weightUnit}),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales`
+                          : kind === 'lots'
+                          ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
+                          : `SKU,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
+                      );
+                    } else {
+                      setImportPayload(
+                        kind === 'jobOrders'
+                          ? JSON.stringify(
+                              [
+                                {
+                                  recipeCode: 'FRM-BAR-014',
+                                  customerOrOrderRef: 'ERP-SAP-77190 (Whole Foods West)',
+                                  targetTotalQtyKg: 500,
+                                  batchSizeLimitKg: 250,
+                                  productionLine: 'Station 01 - Micro & Bench Scales'
+                                }
+                              ],
+                              null,
+                              2
+                            )
+                          : kind === 'lots'
+                          ? JSON.stringify(
+                              [
+                                {
+                                  lotCode: 'LOT-1001-01',
+                                  sku: 'RM-1001',
+                                  coaNumber: 'COA-9001',
+                                  qaStatus: 'Quarantine',
+                                  qtyInitialKg: 50,
+                                  expiryDate: '2027-12-31',
+                                  storageZone: 'Receiving Bay R-01'
+                                }
+                              ],
+                              null,
+                              2
+                            )
+                          : JSON.stringify(
+                              [
+                                {
+                                  sku: 'RM-7010',
+                                  name: 'Organic Coconut Sugar',
+                                  reorderPointKg: 60,
+                                  activeContentPct: 100
+                                }
+                              ],
+                              null,
+                              2
+                            )
+                      );
+                    }
+                  }}
+                  className="touch-key px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                >
+                  <option value="jobOrders">Job Orders</option>
+                  <option value="materials">Raw Materials</option>
+                  <option value="lots">Inventory Lots</option>
+                </select>
+              </div>
             </div>
 
             {importStatus && (
@@ -1210,6 +1604,25 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
 
             {canErpImport ? (
               <>
+                {importFormat === 'csv' && (
+                  <div className="p-3 border border-dashed border-slate-300 bg-slate-50 rounded flex flex-wrap items-center justify-between gap-3">
+                    <input
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        setImportFileName(file.name);
+                        setImportPayload(await file.text());
+                      }}
+                      className="text-xs text-slate-700 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border file:border-slate-300 file:text-xs file:font-semibold file:bg-white file:text-slate-800 hover:file:bg-slate-100 cursor-pointer"
+                    />
+                    {importFileName && (
+                      <span className="text-xs font-mono text-[#0047B3]">{importFileName}</span>
+                    )}
+                  </div>
+                )}
+
                 <textarea
                   rows={9}
                   value={importPayload}
@@ -1229,17 +1642,36 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                       setImportStatus(null);
                       setImporting(true);
                       try {
-                        const parsed = JSON.parse(importPayload);
-                        if (!Array.isArray(parsed)) {
-                          throw new Error('JSON payload must be an array of objects.');
+                        let records: Record<string, unknown>[];
+                        if (importFormat === 'csv') {
+                          const parsedCsv =
+                            importKind === 'lots'
+                              ? parseLotsCsv(importPayload, weightUnit)
+                              : importKind === 'materials'
+                              ? parseMaterialsCsv(importPayload, weightUnit)
+                              : parseJobOrdersCsv(importPayload, weightUnit);
+                          if (parsedCsv.records.length === 0) {
+                            throw new Error(parsedCsv.errors[0] || 'No valid CSV rows found.');
+                          }
+                          records = parsedCsv.records;
+                        } else {
+                          const parsed = JSON.parse(importPayload);
+                          if (!Array.isArray(parsed)) {
+                            throw new Error('JSON payload must be an array of objects.');
+                          }
+                          records = parsed;
                         }
                         const res = await api.importData({
                           kind: importKind,
-                          records: parsed,
+                          records,
                           operator: activeUser.name
                         });
                         await onRefresh();
-                        setImportStatus(`Imported ${res.importedCount} ${importKind} record(s) and logged to Audit Trail.`);
+                        setImportStatus(
+                          `Imported ${res.importedCount} ${importKind} record(s)${
+                            res.skippedCount ? ` (${res.skippedCount} skipped)` : ''
+                          } and logged to Audit Trail.`
+                        );
                       } catch (err) {
                         setImportError(err instanceof Error ? err.message : 'Import failed.');
                       } finally {
@@ -1249,7 +1681,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                     className="touch-key inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003380] rounded disabled:opacity-50"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{importing ? 'Importing...' : 'Execute ERP Import'}</span>
+                    <span>{importing ? 'Importing...' : `Execute ${importFormat.toUpperCase()} Import`}</span>
                   </button>
                 </div>
               </>

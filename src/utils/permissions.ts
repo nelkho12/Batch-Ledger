@@ -63,7 +63,7 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
     key: 'action:receiveLot',
     group: 'Inventory & Warehouse',
     label: 'Receive Raw Material Lots',
-    description: 'Log incoming supplier deliveries, COAs, and storage locations.'
+    description: 'Log incoming raw material lots, COAs, and storage locations.'
   },
   {
     key: 'action:lotQa',

@@ -76,14 +76,47 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints ---
+    function isOptionalValidTouchscreenSettings(data) {
+      return !('touchscreenSettings' in data) || (
+        data.touchscreenSettings is map &&
+        data.touchscreenSettings.keys().hasAll([
+          'resolutionPreset', 'customWidthPx', 'customHeightPx', 'fitMode',
+          'uiScalePct', 'density', 'readoutSize', 'showRadialGauge',
+          'compactHeader', 'highContrast'
+        ]) &&
+        data.touchscreenSettings.keys().hasOnly([
+          'resolutionPreset', 'customWidthPx', 'customHeightPx', 'fitMode',
+          'uiScalePct', 'density', 'readoutSize', 'showRadialGauge',
+          'compactHeader', 'highContrast'
+        ]) &&
+        data.touchscreenSettings.resolutionPreset in ['auto', '800x600', '1024x768', '1280x800', '1366x768', '1920x1080', '1080x1920', 'custom'] &&
+        data.touchscreenSettings.customWidthPx is number &&
+        data.touchscreenSettings.customWidthPx >= 480 &&
+        data.touchscreenSettings.customWidthPx <= 3840 &&
+        data.touchscreenSettings.customHeightPx is number &&
+        data.touchscreenSettings.customHeightPx >= 480 &&
+        data.touchscreenSettings.customHeightPx <= 3840 &&
+        data.touchscreenSettings.fitMode in ['responsive', 'fit', 'scroll'] &&
+        data.touchscreenSettings.uiScalePct is number &&
+        data.touchscreenSettings.uiScalePct >= 75 &&
+        data.touchscreenSettings.uiScalePct <= 125 &&
+        data.touchscreenSettings.density in ['compact', 'standard', 'glove'] &&
+        data.touchscreenSettings.readoutSize in ['compact', 'standard', 'large'] &&
+        data.touchscreenSettings.showRadialGauge is bool &&
+        data.touchscreenSettings.compactHeader is bool &&
+        data.touchscreenSettings.highContrast is bool
+      );
+    }
+
     function isValidPlantWorkspace(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'touchscreenSettings', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
         data.ownerUid == request.auth.uid &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.weightUnit in ['kg', 'g'] &&
+        isOptionalValidTouchscreenSettings(data) &&
         data.authSetupComplete is bool &&
         isOptionalBoundedString(data, 'updatedBy', 120) &&
         isOptionalBoundedString(data, 'updatedAtIso', 40);
@@ -123,7 +156,7 @@ service cloud.firestore {
 
     function isValidInventoryLot(data) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'lotCode', 'materialId', 'supplierName', 'coaNumber',
+          'id', 'ownerUid', 'lotCode', 'materialId', 'coaNumber',
           'receivedDate', 'expiryDate', 'qtyInitialKg', 'qtyAvailableKg',
           'qtyReservedKg', 'unitCostPerKg', 'qaStatus', 'storageZone',
           'createdAt', 'updatedAt'
@@ -139,7 +172,7 @@ service cloud.firestore {
         data.ownerUid == request.auth.uid &&
         data.lotCode is string && data.lotCode.size() >= 1 && data.lotCode.size() <= 80 &&
         isValidId(data.materialId) &&
-        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 160 &&
+        isOptionalBoundedString(data, 'supplierName', 160) &&
         data.coaNumber is string && data.coaNumber.size() <= 100 &&
         data.receivedDate is string && data.receivedDate.size() <= 32 &&
         data.expiryDate is string && data.expiryDate.size() <= 32 &&
@@ -534,7 +567,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         validUpdateTimestamps(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'weightUnit', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
+          'name', 'weightUnit', 'touchscreenSettings', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
         ]);
       allow delete: if false;
 

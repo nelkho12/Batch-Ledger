@@ -18,6 +18,7 @@ import type {
   WorkstationUser
 } from '../src/types.ts';
 import { createSeedDatabase } from './seed.ts';
+import { normalizeTouchscreenSettings } from '../src/utils/touchscreenSettings.ts';
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -452,6 +453,7 @@ function toPlantFields(db: ManufacturingDatabase, ownerUid: string): Record<stri
     ownerUid,
     name: 'BatchLedger Plant',
     weightUnit: db.systemSettings?.weightUnit === 'g' ? 'g' : 'kg',
+    touchscreenSettings: normalizeTouchscreenSettings(db.systemSettings?.touchscreenSettings),
     authSetupComplete: Boolean(db.authSetupComplete),
     updatedBy: db.systemSettings?.updatedBy,
     updatedAtIso: db.systemSettings?.updatedAt
@@ -1020,6 +1022,7 @@ async function tryMigrateLegacyMainPlant(
   const legacyDb: ManufacturingDatabase = {
     systemSettings: {
       weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
+      touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
       updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
       updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
     },
@@ -1138,6 +1141,7 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
       state.db = {
         systemSettings: {
           weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
+          touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
           updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
           updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
         },
@@ -1158,6 +1162,7 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
       state.db.authSetupComplete = Boolean(plantRaw.authSetupComplete);
       state.db.systemSettings = {
         weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
+        touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
         updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
         updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
       };

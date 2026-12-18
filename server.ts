@@ -54,6 +54,7 @@ import {
   sanitizePermissionKeys,
   type PermissionKey
 } from './src/utils/permissions.ts';
+import { normalizeTouchscreenSettings } from './src/utils/touchscreenSettings.ts';
 import type {
   Allergen,
   AuditTrailEntry,
@@ -63,6 +64,7 @@ import type {
   JobOrder,
   JobOrderPriority,
   JobOrderStatus,
+  MaterialCategory,
   QaStatus,
   RawMaterial,
   Recipe,
@@ -76,7 +78,9 @@ import type {
   ScaleWeightCheckPoint,
   StepRecordStatus,
   StockMovement,
+  StorageRequirement,
   SystemSettings,
+  TouchscreenUiSettings,
   UserGroupRole,
   WeightDisplayUnit,
   WorkstationUser
@@ -339,6 +343,69 @@ app.post('/api/auth/logout', requireAuth, (req, res) => {
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: sanitizeUser(req.authUser!) });
+});
+
+// Verify authorized user password/PIN to unlock manual keypad weight entry
+app.post('/api/auth/unlock-keypad', requireAuth, (req, res) => {
+  const body = req.body as { authUserId?: string; authPassword?: string; batchId?: string };
+  const authPassword = (body.authPassword ?? '').trim();
+  if (!authPassword) {
+    res.status(400).json({ error: 'Password / PIN is required to unlock manual keypad entry.' });
+    return;
+  }
+
+  const db = loadDatabase();
+  const authorizer = body.authUserId
+    ? db.users.find((u) => u.id === body.authUserId)
+    : req.authUser
+    ? db.users.find((u) => u.id === req.authUser!.id)
+    : undefined;
+
+  if (!authorizer) {
+    res.status(403).json({ error: 'Authorizing user not found.' });
+    return;
+  }
+
+  const canAuthorizeUnlock =
+    hasPermission(authorizer, 'action:weigh') ||
+    hasPermission(authorizer, 'action:batchManage') ||
+    hasPermission(authorizer, 'action:overdoseRecalc');
+
+  if (!canAuthorizeUnlock) {
+    res.status(403).json({
+      error: `${authorizer.name} (${authorizer.role}) does not have permission to unlock manual keypad entry.`
+    });
+    return;
+  }
+
+  let passwordValid = false;
+  if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
+    passwordValid = verifyEnvAdminPasscode(authPassword);
+  } else if (authorizer.pinHash) {
+    passwordValid = verifyPin(authPassword, authorizer.pinHash);
+  } else {
+    res.status(403).json({
+      error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
+    });
+    return;
+  }
+
+  if (!passwordValid) {
+    res.status(403).json({ error: 'Invalid password / PIN. Keypad remains locked.' });
+    return;
+  }
+
+  const targetBatch = body.batchId ? db.batches.find((b) => b.id === body.batchId) : undefined;
+  recordAudit(db, {
+    category: 'Weighing',
+    entityRef: targetBatch?.batchNumber ?? 'SCALE-STATION',
+    action: 'Manual Keypad Unlocked',
+    details: `Manual weighing keypad unlocked · Authorized by ${authorizer.name} (${authorizer.role}).`,
+    operator: req.authUser?.name ?? authorizer.name
+  });
+  saveDatabase(db);
+
+  res.json({ ok: true, authorizedBy: authorizer.name, role: authorizer.role });
 });
 
 // Admin-only workstation user, role level & ticked function access management
@@ -613,36 +680,96 @@ app.get('/api/audit-trail', requireAuth, async (req, res) => {
   }
 });
 
-// Master Admin only: update global display weight unit ('kg' | 'g')
+// Update global display weight unit ('kg' | 'g', Master Admin only) and/or touchscreen resolution & UI settings
 app.patch('/api/system-settings', requireAuth, (req, res) => {
   const user = req.authUser!;
-  if (user.role !== 'Administrator') {
-    res.status(403).json({
-      error: 'Only Master Admin (Administrator) can change the system weight display unit.'
-    });
+  const body = (req.body ?? {}) as {
+    weightUnit?: WeightDisplayUnit;
+    touchscreenSettings?: TouchscreenUiSettings;
+  };
+
+  if (body.weightUnit === undefined && body.touchscreenSettings === undefined) {
+    res.status(400).json({ error: 'Provide weightUnit or touchscreenSettings to update.' });
     return;
   }
-  const body = req.body as { weightUnit?: WeightDisplayUnit };
-  if (body.weightUnit !== 'kg' && body.weightUnit !== 'g') {
-    res.status(400).json({ error: 'Invalid weight unit. Choose "kg" or "g".' });
-    return;
+
+  if (body.weightUnit !== undefined) {
+    if (user.role !== 'Administrator') {
+      res.status(403).json({
+        error: 'Only Master Admin (Administrator) can change the system weight display unit.'
+      });
+      return;
+    }
+    if (body.weightUnit !== 'kg' && body.weightUnit !== 'g') {
+      res.status(400).json({ error: 'Invalid weight unit. Choose "kg" or "g".' });
+      return;
+    }
+  }
+
+  const canConfigureTouchscreen =
+    user.role === 'Administrator' ||
+    user.role === 'Supervisor' ||
+    hasPermission(user, 'action:scaleConfig') ||
+    hasPermission(user, 'action:userAdmin');
+
+  if (body.touchscreenSettings !== undefined) {
+    if (!canConfigureTouchscreen) {
+      res.status(403).json({
+        error:
+          'Only Administrators, Supervisors, or users with Scale/Admin access can change touchscreen display settings.'
+      });
+      return;
+    }
+    if (
+      !body.touchscreenSettings ||
+      typeof body.touchscreenSettings !== 'object' ||
+      Array.isArray(body.touchscreenSettings)
+    ) {
+      res.status(400).json({ error: 'Invalid touchscreen settings payload.' });
+      return;
+    }
   }
 
   const db = loadDatabase();
   const prevUnit = db.systemSettings?.weightUnit ?? 'kg';
+  const nextUnit = body.weightUnit ?? prevUnit;
+  const nextTouchscreen =
+    body.touchscreenSettings !== undefined
+      ? normalizeTouchscreenSettings(body.touchscreenSettings)
+      : normalizeTouchscreenSettings(db.systemSettings?.touchscreenSettings);
+
   const nextSettings: SystemSettings = {
-    weightUnit: body.weightUnit,
+    weightUnit: nextUnit,
+    touchscreenSettings: nextTouchscreen,
     updatedBy: user.name,
     updatedAt: new Date().toISOString()
   };
   db.systemSettings = nextSettings;
-  recordAudit(db, {
-    category: 'Data Exchange',
-    entityRef: 'SYSTEM-UNIT',
-    action: `Display Weight Unit Changed (${prevUnit} → ${body.weightUnit})`,
-    details: `Master Admin ${user.name} set global display weight unit to ${body.weightUnit === 'g' ? 'grams (g)' : 'kilograms (kg)'}.`,
-    operator: user.name
-  });
+
+  if (body.weightUnit !== undefined && body.weightUnit !== prevUnit) {
+    recordAudit(db, {
+      category: 'Data Exchange',
+      entityRef: 'SYSTEM-UNIT',
+      action: `Display Weight Unit Changed (${prevUnit} → ${nextUnit})`,
+      details: `Master Admin ${user.name} set global display weight unit to ${nextUnit === 'g' ? 'grams (g)' : 'kilograms (kg)'}.`,
+      operator: user.name
+    });
+  }
+
+  if (body.touchscreenSettings !== undefined) {
+    const resLabel =
+      nextTouchscreen.resolutionPreset === 'custom'
+        ? `${nextTouchscreen.customWidthPx}x${nextTouchscreen.customHeightPx}`
+        : nextTouchscreen.resolutionPreset;
+    recordAudit(db, {
+      category: 'Calibration',
+      entityRef: 'TOUCHSCREEN-UI',
+      action: `Touchscreen Display & UI Settings Updated (${resLabel})`,
+      details: `${user.name} set resolution preset to ${resLabel}, fit mode ${nextTouchscreen.fitMode}, UI zoom ${nextTouchscreen.uiScalePct}%, density ${nextTouchscreen.density}, readout ${nextTouchscreen.readoutSize}, radial gauge ${nextTouchscreen.showRadialGauge ? 'shown' : 'hidden'}.`,
+      operator: user.name
+    });
+  }
+
   saveDatabase(db);
   res.json(nextSettings);
 });
@@ -796,15 +923,9 @@ app.patch(
 // Receive a new raw material inventory lot
 app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
   const body = req.body as Partial<InventoryLot> & { poReference?: string; operator?: string };
-  if (
-    !body.materialId ||
-    !body.lotCode?.trim() ||
-    !body.supplierName?.trim() ||
-    !body.coaNumber?.trim() ||
-    !body.expiryDate
-  ) {
+  if (!body.materialId || !body.lotCode?.trim() || !body.expiryDate) {
     res.status(400).json({
-      error: 'Material, lot code, supplier name, COA number, and expiry date are required.'
+      error: 'Material, lot code, and expiry date are required.'
     });
     return;
   }
@@ -836,19 +957,21 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
       ? 'Hold'
       : 'Quarantine';
   const receivedDate = body.receivedDate || new Date().toISOString().slice(0, 10);
+  const coaNumber = body.coaNumber?.trim() ? body.coaNumber.trim().toUpperCase() : 'N/A';
+  const parsedCost = Number(body.unitCostPerKg);
 
   const newLot: InventoryLot = {
     id: makeId('lot'),
     lotCode: normalizedCode,
     materialId: material.id,
-    supplierName: body.supplierName.trim(),
-    coaNumber: body.coaNumber.trim().toUpperCase(),
+    supplierName: body.supplierName?.trim() || '',
+    coaNumber,
     receivedDate,
     expiryDate: body.expiryDate,
     qtyInitialKg: qtyKg,
     qtyAvailableKg: qtyKg,
     qtyReservedKg: 0,
-    unitCostPerKg: Math.max(0, Number(body.unitCostPerKg) || material.defaultUnitCostPerKg),
+    unitCostPerKg: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0,
     qaStatus,
     qaVerifiedBy: qaStatus === 'Released' ? req.authUser!.name : undefined,
     qaNotes: body.qaNotes?.trim() || undefined,
@@ -866,7 +989,7 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
     balanceAfterKg: qtyKg,
     referenceId: body.poReference?.trim() || newLot.coaNumber,
     operator: req.authUser!.name,
-    notes: `Received from ${newLot.supplierName} (${newLot.qaStatus})`
+    notes: `Received lot ${newLot.lotCode} (${newLot.qaStatus})`
   });
 
   saveDatabase(db);
@@ -1990,6 +2113,8 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     scaleId?: string;
     preWeighed?: boolean;
     operatorNotes?: string;
+    authUserId?: string;
+    authPassword?: string;
   };
 
   const db = loadDatabase();
@@ -2019,13 +2144,128 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     return;
   }
 
+  const op = body.operator?.trim() || req.authUser?.name || batch.leadOperator;
+  const shouldVerify = body.verified ?? true;
+  const requiresReweighPassword = !shouldVerify || lotEntry.verified;
+  let authorizerLabel = '';
+
+  if (requiresReweighPassword) {
+    const authPassword = (body.authPassword ?? '').trim();
+    if (!authPassword) {
+      res.status(400).json({
+        error: 'Password / PIN is required to re-weigh or overwrite a recorded component.'
+      });
+      return;
+    }
+
+    const authorizer = body.authUserId
+      ? db.users.find((u) => u.id === body.authUserId)
+      : req.authUser
+      ? db.users.find((u) => u.id === req.authUser!.id)
+      : undefined;
+
+    if (!authorizer) {
+      res.status(403).json({ error: 'Authorizing user not found.' });
+      return;
+    }
+
+    const canAuthorizeReweigh =
+      hasPermission(authorizer, 'action:weigh') ||
+      hasPermission(authorizer, 'action:batchManage') ||
+      hasPermission(authorizer, 'action:overdoseRecalc');
+
+    if (!canAuthorizeReweigh) {
+      res.status(403).json({
+        error: `${authorizer.name} (${authorizer.role}) does not have permission to authorize re-weighing.`
+      });
+      return;
+    }
+
+    let passwordValid = false;
+    if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
+      passwordValid = verifyEnvAdminPasscode(authPassword);
+    } else if (authorizer.pinHash) {
+      passwordValid = verifyPin(authPassword, authorizer.pinHash);
+    } else {
+      res.status(403).json({
+        error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
+      });
+      return;
+    }
+
+    if (!passwordValid) {
+      res.status(403).json({ error: 'Invalid password / PIN. Re-weigh authorization denied.' });
+      return;
+    }
+
+    authorizerLabel = ` · Authorized by ${authorizer.name} (${authorizer.role})`;
+  }
+
+  if (!shouldVerify) {
+    const prevActualKg = lotEntry.actualWeighedKg;
+    delete lotEntry.actualWeighedKg;
+    lotEntry.verified = false;
+    delete lotEntry.verifiedAt;
+    delete lotEntry.verifiedBy;
+    lotEntry.preWeighed = false;
+    delete lotEntry.scaleId;
+    if (body.operatorNotes !== undefined) {
+      lotEntry.operatorNotes = body.operatorNotes.trim() || undefined;
+    }
+
+    const totalLots = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
+    const verifiedLots = batch.allocations.reduce(
+      (s, a) => s + a.lotsUsed.filter((l) => l.verified).length,
+      0
+    );
+    const weighStep = batch.stepRecords.find((s) => s.phase === 'Ingredient Weighing');
+    if (weighStep) {
+      weighStep.actualObservation = `${verifiedLots} of ${totalLots} allocated lots weighed & verified`;
+      weighStep.status =
+        verifiedLots === totalLots
+          ? 'Completed'
+          : verifiedLots > 0
+          ? 'In Progress'
+          : 'Pending';
+      weighStep.operator = op;
+      weighStep.recordedAt = new Date().toISOString();
+    }
+    batch.collationItems = buildCollationItems(batch, false);
+    batch.collationVerified =
+      batch.collationItems.length > 0 && batch.collationItems.every((c) => c.collated);
+
+    const prevText =
+      prevActualKg !== undefined ? `${prevActualKg.toFixed(3)} kg` : 'unrecorded weight';
+    const noteLabel = lotEntry.operatorNotes ? ` — Reason: "${lotEntry.operatorNotes}"` : '';
+
+    appendJobEvent(db, batch.jobOrderId, {
+      batchNumber: batch.batchNumber,
+      phase: 'Ingredient Weighing',
+      action: `Re-weigh Requested ${alloc.materialName} (${lotEntry.lotCode})`,
+      details: `Cleared previous ${prevText} (target ${lotEntry.allocatedKg.toFixed(3)} kg) for re-weighing (${verifiedLots}/${totalLots} verified)${authorizerLabel}.${noteLabel}`,
+      operator: op,
+      status: 'In Progress'
+    });
+
+    recordAudit(db, {
+      category: 'Weighing',
+      entityRef: batch.batchNumber,
+      action: `Re-weigh Requested: ${alloc.materialName} (${lotEntry.lotCode})`,
+      details: `Previous weight ${prevText} cleared for re-weighing (target ${lotEntry.allocatedKg.toFixed(3)} kg)${authorizerLabel}${noteLabel}`,
+      operator: op
+    });
+
+    saveDatabase(db);
+    res.json(batch);
+    return;
+  }
+
   const actualKg = roundKg(Number(body.actualWeighedKg));
   if (!Number.isFinite(actualKg) || actualKg < 0) {
     res.status(400).json({ error: 'Weighed quantity must be a valid non-negative number.' });
     return;
   }
 
-  const op = body.operator?.trim() || batch.leadOperator;
   const isPreWeighed = Boolean(body.preWeighed);
   const scaleObj =
     !isPreWeighed && body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
@@ -2036,10 +2276,13 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     return;
   }
 
+  const wasAlreadyVerified = lotEntry.verified;
+  const previousKg = lotEntry.actualWeighedKg;
+
   lotEntry.actualWeighedKg = actualKg;
-  lotEntry.verified = body.verified ?? true;
-  lotEntry.verifiedAt = lotEntry.verified ? new Date().toISOString() : undefined;
-  lotEntry.verifiedBy = lotEntry.verified ? op : undefined;
+  lotEntry.verified = true;
+  lotEntry.verifiedAt = new Date().toISOString();
+  lotEntry.verifiedBy = op;
   lotEntry.preWeighed = isPreWeighed;
   if (body.operatorNotes !== undefined) {
     lotEntry.operatorNotes = body.operatorNotes.trim() || undefined;
@@ -2067,17 +2310,20 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     batch.collationItems.length > 0 && batch.collationItems.every((c) => c.collated);
 
   const scaleLabel = isPreWeighed
-    ? ' [Pre-Weighed Supplier Bag]'
+    ? ' [Pre-Weighed Bag]'
     : scaleObj
     ? ` on ${scaleObj.name}`
     : '';
   const noteLabel = lotEntry.operatorNotes ? ` — Note: "${lotEntry.operatorNotes}"` : '';
+  const reweighPrefix = wasAlreadyVerified
+    ? `Re-weighed (prev ${previousKg !== undefined ? previousKg.toFixed(3) : '—'} kg) -> `
+    : '';
 
   appendJobEvent(db, batch.jobOrderId, {
     batchNumber: batch.batchNumber,
     phase: 'Ingredient Weighing',
-    action: `${isPreWeighed ? 'Verified Pre-Weighed Bag' : 'Weighed'} ${alloc.materialName} (${lotEntry.lotCode})`,
-    details: `Target ${lotEntry.allocatedKg.toFixed(3)} kg -> ${actualKg.toFixed(3)} kg${scaleLabel} (${verifiedLots}/${totalLots} verified).${noteLabel}`,
+    action: `${wasAlreadyVerified ? 'Re-weighed' : isPreWeighed ? 'Verified Pre-Weighed Bag' : 'Weighed'} ${alloc.materialName} (${lotEntry.lotCode})`,
+    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> ${actualKg.toFixed(3)} kg${scaleLabel} (${verifiedLots}/${totalLots} verified)${authorizerLabel}.${noteLabel}`,
     operator: op,
     status: 'Completed'
   });
@@ -2085,8 +2331,8 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   recordAudit(db, {
     category: 'Weighing',
     entityRef: batch.batchNumber,
-    action: `Confirmed ${alloc.materialName} (${lotEntry.lotCode})`,
-    details: `Target ${lotEntry.allocatedKg.toFixed(3)} kg -> Actual ${actualKg.toFixed(3)} kg${scaleLabel}${noteLabel}`,
+    action: `${wasAlreadyVerified ? 'Re-weighed' : 'Confirmed'} ${alloc.materialName} (${lotEntry.lotCode})`,
+    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> Actual ${actualKg.toFixed(3)} kg${scaleLabel}${authorizerLabel}${noteLabel}`,
     operator: op
   });
 
@@ -3607,43 +3853,171 @@ app.post('/api/scales/:id/command', requirePerm('action:weigh'), async (req, res
   res.json(execRes);
 });
 
-// Import master materials or production job orders (ERP/MES interface)
-app.post('/api/import', requirePerm('action:erpImport'), (req, res) => {
+// Import master materials, inventory lots, or production job orders (CSV / ERP/MES interface)
+app.post('/api/import', (req, res) => {
   const body = req.body as {
-    kind?: 'materials' | 'jobOrders';
+    kind?: 'materials' | 'lots' | 'jobOrders';
     records?: Record<string, unknown>[];
     operator?: string;
   };
 
   if (!body.kind || !Array.isArray(body.records) || body.records.length === 0) {
-    res.status(400).json({ error: 'Provide import kind (materials | jobOrders) and non-empty records.' });
+    res.status(400).json({ error: 'Provide import kind (materials | lots | jobOrders) and non-empty records.' });
+    return;
+  }
+
+  const allowed =
+    hasPermission(req.authUser, 'action:erpImport') ||
+    (body.kind === 'materials' && hasPermission(req.authUser, 'action:skuCreate')) ||
+    (body.kind === 'lots' && hasPermission(req.authUser, 'action:receiveLot')) ||
+    (body.kind === 'jobOrders' && hasPermission(req.authUser, 'action:jobDispatch'));
+
+  if (!allowed) {
+    res.status(403).json({
+      error: `Insufficient permissions to import ${body.kind}.`
+    });
     return;
   }
 
   const db = loadDatabase();
-  const op = body.operator?.trim() || 'ERP Interface';
+  const op = req.authUser?.name || body.operator?.trim() || 'Data Import';
   let importedCount = 0;
+  let skippedCount = 0;
+  const errors: string[] = [];
 
   if (body.kind === 'materials') {
     for (const row of body.records) {
       const sku = String(row.sku || '').trim().toUpperCase();
       const name = String(row.name || '').trim();
-      if (!sku || !name) continue;
-      if (db.materials.some((m) => m.sku.toUpperCase() === sku)) continue;
+      if (!sku || !name) {
+        skippedCount += 1;
+        errors.push('Skipped material row missing SKU or name.');
+        continue;
+      }
+      if (db.materials.some((m) => m.sku.toUpperCase() === sku)) {
+        skippedCount += 1;
+        errors.push(`Skipped duplicate SKU ${sku}.`);
+        continue;
+      }
+
+      const rawTol = Number(row.defaultTolerancePct);
+      const defaultTolerancePct =
+        Number.isFinite(rawTol) && rawTol > 0
+          ? Math.round(Math.min(25, Math.max(0.01, rawTol)) * 100) / 100
+          : 0.5;
+
+      const parsedCost = Number(row.defaultUnitCostPerKg);
+      const validCategories: MaterialCategory[] = [
+        'Dry Goods',
+        'Dairy & Fats',
+        'Sweeteners',
+        'Proteins',
+        'Hydrocolloids & Acids',
+        'Flavors & Extracts'
+      ];
+      const matchedCat =
+        validCategories.find((c) => c.toLowerCase() === String(row.category || '').trim().toLowerCase()) ??
+        'Dry Goods';
+      const validStorage: StorageRequirement[] = [
+        'Dry (<55% RH)',
+        'Ambient (15-22°C)',
+        'Refrigerated (2-4°C)',
+        'Frozen (-18°C)'
+      ];
+      const matchedStorage =
+        validStorage.find(
+          (s) => s.toLowerCase() === String(row.storageRequirement || '').trim().toLowerCase()
+        ) ?? 'Dry (<55% RH)';
 
       db.materials.push({
         id: makeId('mat'),
         sku,
         name,
-        category: 'Dry Goods',
-        defaultUnitCostPerKg: Math.max(0, Number(row.defaultUnitCostPerKg) || 5.0),
+        category: matchedCat,
+        defaultUnitCostPerKg: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0,
         reorderPointKg: Math.max(0, Number(row.reorderPointKg) || 25),
         allergens: Array.isArray(row.allergens) ? (row.allergens as Allergen[]) : [],
-        storageRequirement: 'Dry (<55% RH)',
+        storageRequirement: matchedStorage,
+        defaultTolerancePct,
         activeContentPct: Math.min(100, Math.max(1, Number(row.activeContentPct) || 100)),
-        ghsHazards: ['None'],
-        barcode: `${sku}-RM`,
+        ghsHazards:
+          Array.isArray(row.ghsHazards) && row.ghsHazards.length > 0
+            ? (row.ghsHazards as GhsHazard[])
+            : ['None'],
+        barcode: String(row.barcode || '').trim() || `${sku}-RM`,
         nutritionPer100g: { calories: 0, proteinG: 0, fatG: 0, carbsG: 0, sugarG: 0, sodiumMg: 0 }
+      });
+      importedCount += 1;
+    }
+  } else if (body.kind === 'lots') {
+    const canDirectRelease = hasPermission(req.authUser, 'action:lotQa');
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    for (const row of body.records) {
+      const lotCode = String(row.lotCode || '').trim().toUpperCase();
+      const rawMatId = String(row.materialId || '').trim();
+      const rawSku = String(row.sku || '').trim().toUpperCase();
+      const material =
+        db.materials.find((m) => m.id === rawMatId) ??
+        db.materials.find((m) => m.sku.toUpperCase() === rawSku);
+
+      if (!lotCode || !material) {
+        skippedCount += 1;
+        errors.push(`Skipped lot ${lotCode || '(blank)'}: unknown SKU ${rawSku || rawMatId || '(none)'}.`);
+        continue;
+      }
+      if (db.lots.some((l) => l.lotCode.toUpperCase() === lotCode)) {
+        skippedCount += 1;
+        errors.push(`Skipped duplicate lot ${lotCode}.`);
+        continue;
+      }
+
+      const qtyKg = roundKg(Number(row.qtyInitialKg));
+      const expiryDate = String(row.expiryDate || '').trim();
+      if (!Number.isFinite(qtyKg) || qtyKg <= 0 || !expiryDate) {
+        skippedCount += 1;
+        errors.push(`Skipped lot ${lotCode}: valid quantity and expiry date required.`);
+        continue;
+      }
+
+      const requestedQa = String(row.qaStatus || 'Quarantine').trim();
+      const qaStatus: QaStatus =
+        canDirectRelease && requestedQa === 'Released'
+          ? 'Released'
+          : requestedQa === 'Hold'
+          ? 'Hold'
+          : 'Quarantine';
+
+      const newLot: InventoryLot = {
+        id: makeId('lot'),
+        lotCode,
+        materialId: material.id,
+        supplierName: '',
+        coaNumber: String(row.coaNumber || '').trim().toUpperCase() || 'N/A',
+        receivedDate: String(row.receivedDate || '').trim() || todayIso,
+        expiryDate,
+        qtyInitialKg: qtyKg,
+        qtyAvailableKg: qtyKg,
+        qtyReservedKg: 0,
+        unitCostPerKg: 0,
+        qaStatus,
+        qaVerifiedBy: qaStatus === 'Released' ? op : undefined,
+        qaNotes: row.qaNotes ? String(row.qaNotes).trim() : undefined,
+        storageZone: String(row.storageZone || '').trim() || 'Receiving Bay R-01'
+      };
+
+      db.lots.unshift(newLot);
+      addMovement(db, {
+        type: 'Receive',
+        lotId: newLot.id,
+        lotCode: newLot.lotCode,
+        materialId: material.id,
+        materialName: material.name,
+        deltaKg: qtyKg,
+        balanceAfterKg: qtyKg,
+        referenceId: newLot.coaNumber,
+        operator: op,
+        notes: `CSV/Batch import (${newLot.qaStatus})`
       });
       importedCount += 1;
     }
@@ -3651,9 +4025,15 @@ app.post('/api/import', requirePerm('action:erpImport'), (req, res) => {
     for (const row of body.records) {
       const recipeCode = String(row.recipeCode || '').trim().toUpperCase();
       const recipe = db.recipes.find((r) => r.code.toUpperCase() === recipeCode) || db.recipes[0];
-      if (!recipe) continue;
+      if (!recipe) {
+        skippedCount += 1;
+        continue;
+      }
       const targetTotalQtyKg = roundKg(Number(row.targetTotalQtyKg) || recipe.standardBatchSizeKg);
-      if (!Number.isFinite(targetTotalQtyKg) || targetTotalQtyKg <= 0) continue;
+      if (!Number.isFinite(targetTotalQtyKg) || targetTotalQtyKg <= 0) {
+        skippedCount += 1;
+        continue;
+      }
 
       const scheduledDate = String(row.scheduledDate || new Date().toISOString().slice(0, 10));
       const seq = String(db.jobOrders.length + 1).padStart(2, '0');
@@ -3676,7 +4056,7 @@ app.post('/api/import', requirePerm('action:erpImport'), (req, res) => {
         dueDate: String(row.dueDate || addDaysIso(scheduledDate, 2)),
         productionLine: String(row.productionLine || 'Station 01 - Micro & Bench Scales'),
         supervisor: op,
-        notes: 'Imported via ERP/MES data interface.',
+        notes: 'Imported via CSV / ERP data interface.',
         createdAt: new Date().toISOString(),
         batchIds: [],
         eventLogs: [
@@ -3700,13 +4080,13 @@ app.post('/api/import', requirePerm('action:erpImport'), (req, res) => {
   recordAudit(db, {
     category: 'Data Exchange',
     entityRef: body.kind,
-    action: `ERP/MES Import (${body.kind})`,
-    details: `Imported ${importedCount} record(s) from external payload.`,
+    action: `Data Import (${body.kind})`,
+    details: `Imported ${importedCount} record(s)${skippedCount > 0 ? `, skipped ${skippedCount}` : ''}.`,
     operator: op
   });
 
   saveDatabase(db);
-  res.json({ importedCount });
+  res.json({ importedCount, skippedCount, errors: errors.slice(0, 10) });
 });
 
 function escapeXml(val: unknown): string {

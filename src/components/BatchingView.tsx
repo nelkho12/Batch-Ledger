@@ -2,12 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
-  Barcode,
   Check,
   CheckCircle2,
-  ClipboardCheck,
   FileText,
-  Layers,
   PackageCheck,
   Play,
   Plus,
@@ -19,18 +16,15 @@ import {
 import { api } from '../api/client';
 import type {
   BatchRun,
-  CollationItem,
   InterfaceMode,
   ManufacturingDatabase,
-  StepRecordStatus,
-  UserGroupRole,
+  TouchscreenUiSettings,
   WeightDisplayUnit,
   WorkstationUser
 } from '../types';
 import {
   displayToKg,
   formatWeight,
-  formatWeightNumber,
   formatWeightPlain,
   getMaterialStockSummary
 } from '../utils/calculations';
@@ -44,6 +38,7 @@ interface BatchingViewProps {
   db: ManufacturingDatabase;
   activeUser: WorkstationUser;
   interfaceMode?: InterfaceMode;
+  touchSettings?: TouchscreenUiSettings;
   onRequestSwitchUser: (badgeBarcode: string) => void;
   initialSelectedBatchId?: string | null;
   newBatchPreset?: { recipeId: string; batchSizeKg: number } | null;
@@ -54,12 +49,13 @@ interface BatchingViewProps {
   onLaunchTouchscreen?: (batchId: string) => void;
 }
 
-type ExecStepTab = 'picking' | 'terminal' | 'sop' | 'finish';
+type ExecStepTab = 'picking' | 'terminal';
 
 export function BatchingView({
   db,
   activeUser,
   interfaceMode = 'touchscreen',
+  touchSettings,
   onRequestSwitchUser,
   initialSelectedBatchId,
   newBatchPreset,
@@ -73,11 +69,6 @@ export function BatchingView({
   const isTouchscreen = interfaceMode === 'touchscreen';
   const canBatchManage = hasPermission(activeUser, 'action:batchManage');
   const canWeigh = hasPermission(activeUser, 'action:weigh');
-  const canQaRelease = hasPermission(activeUser, 'action:batchQaRelease');
-  const canEditBatchTolerance =
-    canBatchManage ||
-    hasPermission(activeUser, 'action:overdoseRecalc') ||
-    hasPermission(activeUser, 'action:recipeEdit');
   const defaultActiveBatch =
     db.batches.find((b) => b.status === 'In Progress' || b.status === 'Planned') ??
     db.batches[0];
@@ -96,25 +87,10 @@ export function BatchingView({
     db.pagination?.batches?.nextCursor ?? null
   );
   const [loadingMoreBatches, setLoadingMoreBatches] = useState(false);
-  const [editingTolMaterialId, setEditingTolMaterialId] = useState<string | null>(null);
-  const [editingTolValue, setEditingTolValue] = useState<string>('');
 
   const [execTab, setExecTab] = useState<ExecStepTab>('terminal');
   const [standaloneScaleMode, setStandaloneScaleMode] = useState(false);
   const [printLabel, setPrintLabel] = useState<PrintableLabelData | null>(null);
-
-  const [weighInputs, setWeighInputs] = useState<Record<string, string>>({});
-  const [stepObsInputs, setStepObsInputs] = useState<Record<string, string>>({});
-  const [ccpReadings, setCcpReadings] = useState<Record<string, string>>({});
-  const [collationScanInput, setCollationScanInput] = useState('');
-  const [collationVesselInput, setCollationVesselInput] = useState('Master Batch Tote #1');
-  const [actualYieldInput, setActualYieldInput] = useState('');
-  const [qaOfficer, setQaOfficer] = useState(activeUser.name);
-  const [qaSecondSigner, setQaSecondSigner] = useState(
-    db.users.find((u) => u.name !== activeUser.name)?.name ?? 'R. Chen'
-  );
-  const [qaSecondRole, setQaSecondRole] = useState<UserGroupRole>('Supervisor');
-  const [qaNotes, setQaNotes] = useState('');
 
   // Start Batch Modal
   const [showNewModal, setShowNewModal] = useState(false);
@@ -139,20 +115,15 @@ export function BatchingView({
       if (target) {
         if (target.status === 'Released' || target.status === 'Rejected') {
           setStatusFilter('All');
-          setExecTab('finish');
-        } else if (target.status === 'QA Review') {
-          setStatusFilter('Active');
-          setExecTab('finish');
         } else {
           setStatusFilter('Active');
-          setExecTab('terminal');
         }
+        setExecTab('terminal');
       }
     }
   }, [initialSelectedBatchId, db.batches]);
 
   useEffect(() => {
-    setQaOfficer(activeUser.name);
     setNewOperator(activeUser.name);
   }, [activeUser.name]);
 
@@ -221,31 +192,8 @@ export function BatchingView({
 
   useEffect(() => {
     if (!selectedBatch) return;
-    const nextWeigh: Record<string, string> = {};
-    for (const alloc of selectedBatch.allocations) {
-      for (const lot of alloc.lotsUsed) {
-        nextWeigh[`${alloc.materialId}:${lot.lotId}`] = formatWeightPlain(
-          lot.actualWeighedKg ?? lot.allocatedKg,
-          weightUnit,
-          3
-        );
-      }
-    }
-    setWeighInputs(nextWeigh);
-    const defaultYieldPct = selectedRecipe?.expectedYieldPct ?? 97;
-    const yieldKg =
-      selectedBatch.actualYieldKg !== undefined
-        ? selectedBatch.actualYieldKg
-        : Math.round(selectedBatch.targetBatchSizeKg * (defaultYieldPct / 100) * 100) / 100;
-    setActualYieldInput(formatWeightPlain(yieldKg, weightUnit, 2));
-    setCollationVesselInput(
-      selectedBatch.collationVessel ||
-        selectedRecipe?.targetSpecs?.containerTarget ||
-        'Master Batch Tote #1'
-    );
-    setCollationScanInput('');
     setActionError(null);
-  }, [selectedBatch?.id, selectedRecipe?.expectedYieldPct, weightUnit]);
+  }, [selectedBatch?.id]);
 
   useEffect(() => {
     const rec = db.recipes.find((r) => r.id === newRecipeId);
@@ -319,133 +267,6 @@ export function BatchingView({
     }
   };
 
-  const handleRecordStep = async (
-    stepId: string,
-    defaultTitle: string,
-    statusOverride?: StepRecordStatus,
-    obsOverride?: string
-  ) => {
-    if (!selectedBatch) return;
-    const obs = (obsOverride ?? stepObsInputs[stepId] ?? '').trim();
-    const st = statusOverride ?? 'Completed';
-    if (!obs && st === 'Completed') {
-      setActionError(`Enter an observation or tap Quick Complete for "${defaultTitle}".`);
-      return;
-    }
-    setActionError(null);
-    setSaving(true);
-    try {
-      await api.recordBatchStep(selectedBatch.id, stepId, {
-        actualObservation: obs || 'Recorded on operator terminal',
-        status: st,
-        operator: activeUser.name
-      });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to record production step.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleVerifyWeighOut = async (materialId: string, lotId: string, verified: boolean) => {
-    if (!selectedBatch) return;
-    setActionError(null);
-    const rawVal = Number(weighInputs[`${materialId}:${lotId}`]);
-    if (!Number.isFinite(rawVal) || rawVal < 0) {
-      setActionError(`Enter a valid non-negative weight in ${weightUnit}.`);
-      return;
-    }
-    const valKg = displayToKg(rawVal, weightUnit);
-    setSaving(true);
-    try {
-      await api.weighBatchIngredient(selectedBatch.id, {
-        materialId,
-        lotId,
-        actualWeighedKg: valKg,
-        verified,
-        operator: activeUser.name
-      });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to record weigh-out.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleLogCcp = async (
-    ccpId: string,
-    stepName: string,
-    criticalLimit: string,
-    passed: boolean,
-    readingOverride?: string
-  ) => {
-    if (!selectedBatch) return;
-    const reading = (readingOverride ?? ccpReadings[ccpId] ?? '').trim();
-    if (!reading) {
-      setActionError(`Enter a check value or tap Pass Within Spec for "${stepName}".`);
-      return;
-    }
-    setActionError(null);
-    setSaving(true);
-    try {
-      await api.logBatchCcp(selectedBatch.id, {
-        ccpId,
-        stepName,
-        criticalLimit,
-        actualReading: reading,
-        passed,
-        checkedBy: activeUser.name
-      });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to log scale verification.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleCompleteBatch = async () => {
-    if (!selectedBatch) return;
-    setActionError(null);
-    setSaving(true);
-    try {
-      await api.completeBatch(selectedBatch.id, {
-        actualYieldKg: displayToKg(Number(actualYieldInput), weightUnit),
-        operator: activeUser.name
-      });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to complete batch.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleQaDecision = async (decision: 'Released' | 'Rejected') => {
-    if (!selectedBatch) return;
-    setActionError(null);
-    setSaving(true);
-    try {
-      await api.qaReleaseBatch(selectedBatch.id, {
-        decision,
-        qaReleaseBy: qaOfficer,
-        qaReleaseNotes:
-          qaNotes ||
-          (decision === 'Released'
-            ? 'All scale weigh-outs & verification checks passed.'
-            : 'Failed QA review.'),
-        secondSigner: qaSecondSigner,
-        secondSignerRole: qaSecondRole
-      });
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to record QA decision.');
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const handleTogglePick = async (materialId?: string, lotCode?: string, verifyAll?: boolean) => {
     if (!selectedBatch) return;
@@ -466,49 +287,6 @@ export function BatchingView({
     }
   };
 
-  const handleCollationUpdate = async (opts: {
-    itemId?: string;
-    containerCode?: string;
-    collated?: boolean;
-    verifyAll?: boolean;
-  }) => {
-    if (!selectedBatch) return;
-    setActionError(null);
-    setSaving(true);
-    try {
-      await api.updateBatchCollation(selectedBatch.id, {
-        ...opts,
-        vesselRef: collationVesselInput.trim() || 'Master Batch Tote #1',
-        operator: activeUser.name
-      });
-      if (opts.containerCode) {
-        setCollationScanInput('');
-      }
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update batch collation.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleOpenCollationManifest = () => {
-    if (!selectedBatch) return;
-    setPrintLabel({
-      title: `Collation Manifest · ${selectedBatch.recipeName}`,
-      subtitle: `Vessel: ${collationVesselInput} (${collatedCount}/${totalCollation} containers)`,
-      code: `COL-${selectedBatch.batchNumber}`,
-      batchNumber: selectedBatch.batchNumber,
-      netWeightKg: collationItems.reduce((sum, item) => sum + item.weighedKg, 0),
-      targetWeightKg: selectedBatch.targetBatchSizeKg,
-      weightUnit,
-      expiryDate: selectedBatch.expiryDate,
-      storageRequirement: selectedRecipe?.storageInstructions,
-      allergens: selectedBatch.allergensDeclared,
-      operator: activeUser.name,
-      timestamp: new Date().toISOString()
-    });
-  };
 
   const handleOpenBatchLabel = () => {
     if (!selectedBatch) return;
@@ -542,7 +320,7 @@ export function BatchingView({
     }
   };
 
-  // Derived progress counts for the 4-step workflow
+  // Derived progress counts for the 2-step workflow
   const pickingItems = selectedBatch?.pickingItems ?? [];
   const pickedCount = pickingItems.filter((p) => p.picked).length;
   const totalLots =
@@ -553,56 +331,8 @@ export function BatchingView({
       0
     ) ?? 0;
   const allWeighed = totalLots > 0 && weighedLots === totalLots;
-  const collationItems: CollationItem[] = useMemo(() => {
-    if (!selectedBatch) return [];
-    if (Array.isArray(selectedBatch.collationItems) && selectedBatch.collationItems.length > 0) {
-      return selectedBatch.collationItems;
-    }
-    const shortBatch = selectedBatch.batchNumber.replace(/^B-/, '');
-    let seq = 0;
-    const derived: CollationItem[] = [];
-    for (const alloc of selectedBatch.allocations) {
-      for (const l of alloc.lotsUsed) {
-        seq += 1;
-        derived.push({
-          id: `${alloc.materialId}:${l.lotId}`,
-          materialId: alloc.materialId,
-          sku: alloc.sku,
-          materialName: alloc.materialName,
-          stage: alloc.stage,
-          lotId: l.lotId,
-          lotCode: l.lotCode,
-          containerCode: `CNT-${shortBatch}-${String(seq).padStart(2, '0')}`,
-          weighedKg: l.actualWeighedKg ?? l.allocatedKg,
-          collated: selectedBatch.status === 'Released' || selectedBatch.status === 'QA Review',
-          vesselRef: selectedBatch.collationVessel || 'Master Batch Tote #1'
-        });
-      }
-    }
-    return derived;
-  }, [selectedBatch]);
-  const totalCollation = collationItems.length;
-  const collatedCount = collationItems.filter((c) => c.collated).length;
-  const allCollated = totalCollation > 0 && collatedCount === totalCollation;
-  const totalCcp = selectedRecipe?.ccpSteps.length ?? 0;
-  const doneCcp = selectedBatch?.ccpLogs.length ?? 0;
-  const totalSop = selectedBatch?.stepRecords?.length ?? 0;
-  const doneSop =
-    selectedBatch?.stepRecords?.filter((s) => s.status === 'Completed').length ?? 0;
   const isEditable =
     selectedBatch?.status === 'In Progress' || selectedBatch?.status === 'Planned';
-
-  const adjustYield = (deltaKg: number) => {
-    const curKg = displayToKg(Number(actualYieldInput) || 0, weightUnit);
-    const nextKg = Math.max(0, Math.round((curKg + deltaKg) * 1000) / 1000);
-    setActualYieldInput(formatWeightPlain(nextKg, weightUnit, 2));
-  };
-
-  const setYieldPct = (pct: number) => {
-    if (!selectedBatch) return;
-    const valKg = Math.round(selectedBatch.targetBatchSizeKg * (pct / 100) * 100) / 100;
-    setActualYieldInput(formatWeightPlain(valKg, weightUnit, 2));
-  };
 
   return (
     <div className="space-y-4">
@@ -671,11 +401,7 @@ export function BatchingView({
                   onClick={() => {
                     setStandaloneScaleMode(false);
                     setSelectedBatchId(batch.id);
-                    if (batch.status === 'QA Review' || batch.status === 'Released') {
-                      setExecTab('finish');
-                    } else {
-                      setExecTab('terminal');
-                    }
+                    setExecTab('terminal');
                   }}
                   className={`touch-key px-3.5 py-2 text-xs rounded border text-left transition-colors ${
                     active
@@ -733,6 +459,7 @@ export function BatchingView({
         <ScaleWeightIndicator
           db={db}
           activeUser={activeUser}
+          touchSettings={touchSettings}
           onOpenLabel={(lbl) => setPrintLabel(lbl)}
           statusBanner={
             !selectedBatch
@@ -852,8 +579,8 @@ export function BatchingView({
               </div>
             )}
 
-            {/* 4-Step Touch Execution Stepper */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            {/* 2-Step Touch Execution Stepper */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setExecTab('picking')}
@@ -911,76 +638,6 @@ export function BatchingView({
                   <CheckCircle2
                     className={`w-4 h-4 shrink-0 ${
                       execTab === 'terminal' ? 'text-white' : 'text-emerald-600'
-                    }`}
-                  />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setExecTab('sop')}
-                className={`touch-key px-3.5 py-2.5 rounded border text-left transition-colors flex items-center justify-between gap-2 ${
-                  execTab === 'sop'
-                    ? 'bg-[#0047B3] border-[#003380] text-white'
-                    : 'bg-white border-slate-300 text-slate-800 hover:border-slate-500'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold flex items-center gap-1.5">
-                    <ClipboardCheck className="w-4 h-4 shrink-0" />
-                    <span>3. Checks &amp; SOP</span>
-                  </div>
-                  <div
-                    className={`font-mono text-[11px] mt-0.5 ${
-                      execTab === 'sop' ? 'text-blue-100' : 'text-slate-600'
-                    }`}
-                  >
-                    {doneCcp}/{totalCcp} checks · {doneSop}/{totalSop} steps
-                  </div>
-                </div>
-                {doneCcp >= totalCcp && totalSop > 0 && doneSop === totalSop && (
-                  <CheckCircle2
-                    className={`w-4 h-4 shrink-0 ${
-                      execTab === 'sop' ? 'text-white' : 'text-emerald-600'
-                    }`}
-                  />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setExecTab('finish')}
-                className={`touch-key px-3.5 py-2.5 rounded border text-left transition-colors flex items-center justify-between gap-2 ${
-                  execTab === 'finish'
-                    ? 'bg-[#0047B3] border-[#003380] text-white'
-                    : 'bg-white border-slate-300 text-slate-800 hover:border-slate-500'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold flex items-center gap-1.5">
-                    <Layers className="w-4 h-4 shrink-0" />
-                    <span>
-                      {selectedBatch.status === 'QA Review'
-                        ? '4. Collation & QA'
-                        : selectedBatch.status === 'Released'
-                        ? '4. Collated & Released'
-                        : '4. Collation & Yield'}
-                    </span>
-                  </div>
-                  <div
-                    className={`font-mono text-[11px] mt-0.5 ${
-                      execTab === 'finish' ? 'text-blue-100' : 'text-slate-600'
-                    }`}
-                  >
-                    {selectedBatch.actualYieldKg !== undefined
-                      ? `${collatedCount}/${totalCollation} collated · ${formatWeight(selectedBatch.actualYieldKg, weightUnit, 1)}`
-                      : `${collatedCount}/${totalCollation} collated${allWeighed ? ' · Ready' : ''}`}
-                  </div>
-                </div>
-                {(selectedBatch.status === 'Released' || allCollated) && (
-                  <CheckCircle2
-                    className={`w-4 h-4 shrink-0 ${
-                      execTab === 'finish' ? 'text-white' : 'text-emerald-600'
                     }`}
                   />
                 )}
@@ -1109,16 +766,18 @@ export function BatchingView({
                 <div className="p-4 border border-amber-300 bg-amber-50 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-amber-900">
                     <span className="font-semibold text-slate-900">Weigh-out complete — awaiting QA Sign-Off.</span>{' '}
-                    Proceed to Step 4 to release or hold finished lot {selectedBatch.finishedLotCode}.
+                    Finished lot <span className="font-mono font-semibold">{selectedBatch.finishedLotCode}</span> is queued for QA release.
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setExecTab('finish')}
-                    className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded"
-                  >
-                    <span>Open QA Sign-Off</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
+                  {!isTouchscreen && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenComplianceBmr(selectedBatch.id)}
+                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded"
+                    >
+                      <span>Open BMR / COA</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1127,6 +786,7 @@ export function BatchingView({
                 batch={selectedBatch}
                 activeUser={activeUser}
                 interfaceMode={interfaceMode}
+                touchSettings={isTouchscreen ? touchSettings : undefined}
                 onSelectBatch={(id) => setSelectedBatchId(id)}
                 onRequestSwitchUser={onRequestSwitchUser}
                 onRefresh={onRefresh}
@@ -1136,881 +796,7 @@ export function BatchingView({
               {allWeighed && isEditable && (
                 <div className="p-4 border border-emerald-300 bg-emerald-50 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-emerald-900">
-                    <span className="font-semibold text-slate-900">All {totalLots} ingredients weighed and verified!</span>{' '}
-                    Proceed to Step 3 for scale verification checks and SOP sign-off, or jump to Step 4 to enter yield.
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setExecTab('sop')}
-                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-emerald-800 bg-white border border-emerald-400 hover:bg-emerald-100 rounded"
-                    >
-                      <span>Step 3: Scale Checks &amp; SOP</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setExecTab('finish')}
-                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded"
-                    >
-                      <span>Step 4: Yield &amp; Finish</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* STEP 3: Scale Checks, SOP Records & Direct Lot Table */}
-          {execTab === 'sop' && (
-            <div className="p-5 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-display font-semibold text-slate-900">
-                    Step 3 · Scale Verification Checks &amp; Production SOP
-                  </h2>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Tap 1-click Pass/Complete buttons to verify checks without typing, or add custom readings when needed
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setExecTab('finish')}
-                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
-                >
-                  <span>Next: Yield &amp; Finish</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Scale & Pre-Weigh Verification Checks (1-Tap Touch Cards) */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-display font-semibold text-slate-900">
-                  Scale &amp; Pre-Weigh Verification Checks ({doneCcp}/{totalCcp})
-                </h3>
-                <div className="divide-y divide-slate-200 border border-slate-300">
-                  {(selectedRecipe?.ccpSteps ?? []).map((ccp) => {
-                    const logged = selectedBatch.ccpLogs.find((l) => l.ccpId === ccp.id);
-                    return (
-                      <div
-                        key={ccp.id}
-                        className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs bg-slate-50"
-                      >
-                        <div className="space-y-1">
-                          <div className="font-semibold text-sm text-slate-900">{ccp.stepName}</div>
-                          <div className="text-slate-600">
-                            Acceptance Limit:{' '}
-                            <span className="font-mono text-slate-900 font-medium">{ccp.criticalLimit}</span> ·{' '}
-                            {ccp.monitoringMethod}
-                          </div>
-                          {logged && (
-                            <div
-                              className={`font-semibold ${
-                                logged.passed ? 'text-emerald-700' : 'text-red-700'
-                              }`}
-                            >
-                              Recorded: <span className="font-mono">{logged.actualReading}</span> ·{' '}
-                              {logged.passed ? 'PASS' : 'FAIL'} by {logged.checkedBy}
-                            </div>
-                          )}
-                        </div>
-
-                        {isEditable && canWeigh && (
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <input
-                              type="text"
-                              value={ccpReadings[ccp.id] ?? ''}
-                              onChange={(e) =>
-                                setCcpReadings((prev) => ({ ...prev, [ccp.id]: e.target.value }))
-                              }
-                              placeholder="Optional reading (e.g. 20.001 kg)..."
-                              className="touch-key w-52 px-3 py-2 font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
-                            />
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                handleLogCcp(
-                                  ccp.id,
-                                  ccp.stepName,
-                                  ccp.criticalLimit,
-                                  true,
-                                  ccpReadings[ccp.id]?.trim() || `Verified OK (${ccp.criticalLimit})`
-                                )
-                              }
-                              className="touch-key inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded whitespace-nowrap"
-                            >
-                              <Check className="w-4 h-4" />
-                              <span>Pass Check</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                handleLogCcp(
-                                  ccp.id,
-                                  ccp.stepName,
-                                  ccp.criticalLimit,
-                                  false,
-                                  ccpReadings[ccp.id]?.trim() || 'Out of specification'
-                                )
-                              }
-                              className="touch-key px-3.5 py-2 font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded whitespace-nowrap"
-                            >
-                              Flag Fail
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Step-by-Step Production SOP (1-Tap Touch Complete) */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-display font-semibold text-slate-900">
-                  Step-by-Step Production SOP &amp; Batching Records ({doneSop}/{totalSop})
-                </h3>
-                <div className="divide-y divide-slate-200 border border-slate-300">
-                  {(selectedBatch.stepRecords ?? []).map((step) => (
-                    <div key={step.id} className="p-4 flex flex-col gap-3 text-xs bg-white">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-semibold text-[#0047B3]">
-                              Step {step.stepNumber}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-slate-600">{step.phase}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-sm text-slate-900">{step.title}</span>
-                          </div>
-                          <div className="text-slate-600 mt-0.5">
-                            Target Spec: <span className="font-mono text-slate-900 font-medium">{step.targetSpec}</span>
-                          </div>
-                        </div>
-                        <StatusLabel status={step.status} />
-                      </div>
-
-                      {step.actualObservation && (
-                        <div className="text-slate-700 bg-slate-50 px-3 py-2 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                          <span>
-                            Recorded: <span className="font-mono font-semibold text-slate-900">{step.actualObservation}</span>
-                          </span>
-                          <span className="text-slate-600 font-mono">
-                            {step.operator}
-                            {step.recordedAt ? ` · ${step.recordedAt.slice(0, 16).replace('T', ' ')}` : ''}
-                          </span>
-                        </div>
-                      )}
-
-                      {isEditable && canWeigh && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="text"
-                            value={stepObsInputs[step.id] ?? ''}
-                            onChange={(e) =>
-                              setStepObsInputs((prev) => ({ ...prev, [step.id]: e.target.value }))
-                            }
-                            placeholder="Optional note or measurement..."
-                            className="touch-key flex-1 min-w-[200px] px-3 py-2 font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
-                          />
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              handleRecordStep(
-                                step.id,
-                                step.title,
-                                'Completed',
-                                stepObsInputs[step.id]?.trim() || `Verified within spec (${step.targetSpec})`
-                              )
-                            }
-                            className="touch-key inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
-                          >
-                            <Check className="w-4 h-4" />
-                            <span>Complete Step</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() =>
-                              handleRecordStep(
-                                step.id,
-                                step.title,
-                                'Deviation',
-                                stepObsInputs[step.id]?.trim() || 'Operator flagged deviation'
-                              )
-                            }
-                            className="touch-key px-3.5 py-2 font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded whitespace-nowrap"
-                          >
-                            Deviation
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Direct Tabular Weight Review (PC Monitor Only — Operators weigh via Step 2 Terminal) */}
-              {!isTouchscreen && (
-              <div className="space-y-3">
-                <h3 className="text-sm font-display font-semibold text-slate-900">
-                  Ingredient Weigh-Out Audit Table ({weighedLots}/{totalLots} verified)
-                </h3>
-                <div className="overflow-x-auto border border-slate-300">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
-                        <th className="py-3 px-4">Ingredient &amp; Stage</th>
-                        <th className="py-3 px-4">Allocated Lot / COA</th>
-                        <th className="py-3 px-4 text-right">Target ({weightUnit})</th>
-                        <th className="py-3 px-4 text-right">Actual Scale ({weightUnit})</th>
-                        <th className="py-3 px-4 text-right">Var %</th>
-                        <th className="py-3 px-4 text-right">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 text-xs">
-                      {selectedBatch.allocations.map((alloc, allocIdx) =>
-                        alloc.lotsUsed.map((lotEntry) => {
-                          const key = `${alloc.materialId}:${lotEntry.lotId}`;
-                          const inputValKg = displayToKg(
-                            Number(weighInputs[key] ?? formatWeightPlain(lotEntry.allocatedKg, weightUnit, 3)),
-                            weightUnit
-                          );
-                          const variancePct =
-                            lotEntry.allocatedKg > 0
-                              ? ((inputValKg - lotEntry.allocatedKg) / lotEntry.allocatedKg) * 100
-                              : 0;
-                          const isRowOverdose = variancePct > alloc.tolerancePct;
-                          const isRowUnderdose = variancePct < -alloc.tolerancePct;
-                          const outOfTolerance = isRowOverdose || isRowUnderdose;
-
-                          return (
-                            <tr key={key} className="hover:bg-blue-50/40">
-                              <td className="py-3 px-4">
-                                <div className="font-medium text-slate-900">
-                                  {isConfidentialMasked
-                                    ? `Confidential Component #${allocIdx + 1}`
-                                    : alloc.materialName}
-                                </div>
-                                <div className="text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
-                                  <span>
-                                    {isConfidentialMasked ? `CONF-${allocIdx + 1}` : alloc.sku} · {alloc.stage} ·
-                                  </span>
-                                  {editingTolMaterialId === alloc.materialId && isEditable && canEditBatchTolerance ? (
-                                    <span className="inline-flex items-center gap-1">
-                                      <span>Tol ±</span>
-                                      <input
-                                        type="number"
-                                        step="0.01"
-                                        min="0.01"
-                                        max="25"
-                                        value={editingTolValue}
-                                        onChange={(e) => setEditingTolValue(e.target.value)}
-                                        className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums border border-[#0047B3] rounded bg-white text-slate-900 text-right"
-                                      />
-                                      <span>%</span>
-                                      <button
-                                        type="button"
-                                        disabled={saving}
-                                        onClick={async () => {
-                                          const tol = Number(editingTolValue);
-                                          if (!Number.isFinite(tol) || tol < 0.01 || tol > 25) {
-                                            setActionError('Tolerance must be between ±0.01% and ±25.00%.');
-                                            return;
-                                          }
-                                          setActionError(null);
-                                          setSaving(true);
-                                          try {
-                                            await api.updateBatchIngredientTolerance(selectedBatch.id, {
-                                              materialId: alloc.materialId,
-                                              tolerancePct: tol
-                                            });
-                                            setEditingTolMaterialId(null);
-                                            await onRefresh();
-                                          } catch (err) {
-                                            setActionError(
-                                              err instanceof Error ? err.message : 'Failed to update batch tolerance.'
-                                            );
-                                          } finally {
-                                            setSaving(false);
-                                          }
-                                        }}
-                                        className="px-2 py-0.5 text-[11px] font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
-                                      >
-                                        Save
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setEditingTolMaterialId(null)}
-                                        className="px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 hover:text-slate-900"
-                                      >
-                                        Cancel
-                                      </button>
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <span className="font-mono font-semibold text-slate-800">
-                                        Tol ±{alloc.tolerancePct}%
-                                      </span>
-                                      {isEditable && canEditBatchTolerance && !isConfidentialMasked && (
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setEditingTolMaterialId(alloc.materialId);
-                                            setEditingTolValue(String(alloc.tolerancePct));
-                                          }}
-                                          className="text-[11px] font-semibold text-[#0047B3] hover:underline"
-                                        >
-                                          Edit Tol
-                                        </button>
-                                      )}
-                                    </span>
-                                  )}
-                                </div>
-                                {lotEntry.operatorNotes && (
-                                  <div className="text-[11px] text-[#0047B3] mt-0.5">
-                                    Note: {lotEntry.operatorNotes}
-                                  </div>
-                                )}
-                              </td>
-                              <td className="py-3 px-4 font-mono">
-                                <div className="text-slate-900 font-semibold">{lotEntry.lotCode}</div>
-                                <div className="text-slate-500">
-                                  {lotEntry.coaNumber}
-                                  {lotEntry.preWeighed ? ' · [PRE-WEIGHED BAG]' : ''}
-                                </div>
-                              </td>
-                              <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
-                                {formatWeightNumber(lotEntry.allocatedKg, weightUnit, 3)}
-                              </td>
-                              <td className="py-3 px-4 text-right">
-                                {isEditable && canWeigh ? (
-                                  <input
-                                    type="number"
-                                    step={weightUnit === 'g' ? '1' : '0.001'}
-                                    min="0"
-                                    value={weighInputs[key] ?? ''}
-                                    onChange={(e) =>
-                                      setWeighInputs((prev) => ({
-                                        ...prev,
-                                        [key]: e.target.value
-                                      }))
-                                    }
-                                    className="touch-key w-28 px-3 py-1.5 text-right font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900"
-                                  />
-                                ) : (
-                                  <span className="font-mono tabular-nums text-slate-900">
-                                    {formatWeightNumber(
-                                      lotEntry.actualWeighedKg ?? lotEntry.allocatedKg,
-                                      weightUnit,
-                                      3
-                                    )}
-                                  </span>
-                                )}
-                              </td>
-                              <td
-                                className={`py-3 px-4 text-right font-mono tabular-nums ${
-                                  isRowOverdose
-                                    ? 'text-red-700 font-semibold'
-                                    : isRowUnderdose
-                                    ? 'text-amber-700 font-semibold'
-                                    : 'text-slate-700'
-                                }`}
-                              >
-                                <div className="inline-flex flex-col items-end gap-1">
-                                  <span>
-                                    {variancePct >= 0
-                                      ? `+${variancePct.toFixed(2)}%`
-                                      : `${variancePct.toFixed(2)}%`}
-                                  </span>
-                                  {outOfTolerance && (
-                                    <span
-                                      className={`px-1.5 py-0.5 text-[10px] font-bold border rounded ${
-                                        isRowOverdose
-                                          ? 'blink-overdose-badge'
-                                          : 'blink-underdose-badge'
-                                      }`}
-                                    >
-                                      {isRowOverdose ? 'OVERDOSE' : 'UNDERDOSE'}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                              <td className="py-3 px-4 text-right">
-                                {lotEntry.verified ? (
-                                  <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                                    <Check className="w-4 h-4" />
-                                    <span>Verified</span>
-                                  </span>
-                                ) : isEditable && canWeigh ? (
-                                  <button
-                                    type="button"
-                                    disabled={saving}
-                                    onClick={() =>
-                                      handleVerifyWeighOut(alloc.materialId, lotEntry.lotId, true)
-                                    }
-                                    className="touch-key px-3.5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
-                                  >
-                                    Confirm Weight
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-500">Unverified</span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-              )}
-            </div>
-          )}
-
-          {/* STEP 4: Batch Collation, Yield Entry & QA Disposition */}
-          {execTab === 'finish' && (
-            <div className="p-5 sm:p-6 space-y-6">
-              {/* Readiness Summary Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="p-4 border border-slate-300 bg-slate-50">
-                  <div className="text-slate-600">1. Staging &amp; Picking</div>
-                  <div
-                    className={`mt-1 font-mono text-base font-bold ${
-                      pickedCount === pickingItems.length ? 'text-emerald-700' : 'text-amber-700'
-                    }`}
-                  >
-                    {pickedCount}/{pickingItems.length} Staged
-                  </div>
-                </div>
-                <div className="p-4 border border-slate-300 bg-slate-50">
-                  <div className="text-slate-600">2. Scale Weigh-Out</div>
-                  <div
-                    className={`mt-1 font-mono text-base font-bold ${
-                      allWeighed ? 'text-emerald-700' : 'text-amber-700'
-                    }`}
-                  >
-                    {weighedLots}/{totalLots} Verified
-                  </div>
-                </div>
-                <div className="p-4 border border-slate-300 bg-slate-50">
-                  <div className="text-slate-600">3. Recipe SOP &amp; Checks</div>
-                  <div className="mt-1 font-mono text-base font-bold text-slate-900">
-                    {doneCcp}/{totalCcp} · {doneSop}/{totalSop}
-                  </div>
-                </div>
-                <div className="p-4 border border-slate-300 bg-slate-50">
-                  <div className="text-slate-600">4. Container Collation</div>
-                  <div
-                    className={`mt-1 font-mono text-base font-bold ${
-                      allCollated ? 'text-emerald-700' : 'text-[#0047B3]'
-                    }`}
-                  >
-                    {collatedCount}/{totalCollation} Collated
-                  </div>
-                </div>
-              </div>
-
-              {/* Touch Batch Collation Assembly Panel */}
-              <div className="border border-slate-300 bg-white p-5 space-y-4">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-display font-semibold text-slate-900">
-                      Step 4A · Batch Container Collation &amp; Vessel Assembly
-                    </h2>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Scan or tap each weighed ingredient container to verify collation into the master mixing vessel or staging tote
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={handleOpenCollationManifest}
-                      className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Collation Manifest</span>
-                    </button>
-                    {isEditable && canWeigh && (
-                      <button
-                        type="button"
-                        disabled={saving || allCollated}
-                        onClick={() => void handleCollationUpdate({ verifyAll: true })}
-                        className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>{allCollated ? 'All Containers Collated' : 'Verify All Collated'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-                  <div className="md:col-span-5">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Target Mixing Vessel / Master Tote
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!isEditable || !canWeigh}
-                      value={collationVesselInput}
-                      onChange={(e) => setCollationVesselInput(e.target.value)}
-                      placeholder="Master Batch Tote #1"
-                      className="touch-key w-full px-3 py-2 text-xs font-medium border border-slate-300 rounded bg-white text-slate-900 disabled:bg-slate-50"
-                    />
-                  </div>
-
-                  {isEditable && canWeigh && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!collationScanInput.trim()) return;
-                        void handleCollationUpdate({ containerCode: collationScanInput.trim() });
-                      }}
-                      className="md:col-span-7 flex items-end gap-2"
-                    >
-                      <div className="flex-1">
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Scan Weighed Container / Lot Barcode
-                        </label>
-                        <div className="relative">
-                          <Barcode className="w-4 h-4 text-[#0047B3] absolute left-3 top-3" />
-                          <input
-                            type="text"
-                            value={collationScanInput}
-                            onChange={(e) => setCollationScanInput(e.target.value)}
-                            placeholder={`Scan ${collationItems[0]?.containerCode ?? 'CNT-...'} or lot code...`}
-                            className="touch-key w-full pl-9 pr-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
-                          />
-                        </div>
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={saving || !collationScanInput.trim()}
-                        className="touch-key px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded disabled:opacity-40 whitespace-nowrap"
-                      >
-                        Scan &amp; Collate
-                      </button>
-                    </form>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-                  {collationItems.map((item, idx) => {
-                    const maskedName = isConfidentialMasked
-                      ? `Confidential Component #${idx + 1}`
-                      : item.materialName;
-                    const maskedSku = isConfidentialMasked ? `CONF-${idx + 1}` : item.sku;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        disabled={saving || !isEditable || !canWeigh}
-                        onClick={() =>
-                          void handleCollationUpdate({
-                            itemId: item.id,
-                            collated: !item.collated
-                          })
-                        }
-                        className={`touch-key p-3.5 rounded border text-left transition-colors flex items-center justify-between gap-3 disabled:opacity-75 ${
-                          item.collated
-                            ? 'bg-emerald-50 border-emerald-400'
-                            : 'bg-slate-50 border-slate-300 hover:border-[#0047B3]'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-mono">
-                            <span className="font-bold text-[#0047B3]">{item.containerCode}</span>
-                            <span className="text-slate-400">·</span>
-                            <span className="text-slate-600">{item.stage}</span>
-                          </div>
-                          <div className="text-xs font-semibold text-slate-900 truncate">
-                            {maskedName}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-600 tabular-nums">
-                            {maskedSku} · {item.lotCode} ·{' '}
-                            <span className="font-semibold text-slate-900">
-                              {formatWeight(item.weighedKg, weightUnit, 3)}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="shrink-0 text-right">
-                          {item.collated ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-600 text-white text-[11px] font-semibold">
-                              <Check className="w-3.5 h-3.5" />
-                              <span>Collated</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center px-2.5 py-1.5 rounded bg-white border border-slate-300 text-slate-800 text-[11px] font-semibold">
-                              Tap to Collate
-                            </span>
-                          )}
-                          {item.collatedBy && (
-                            <div className="text-[10px] font-mono text-slate-600 mt-1">
-                              {item.collatedBy}
-                            </div>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {isEditable && !canWeigh && (
-                <div className="p-5 border border-slate-300 bg-slate-50 text-xs text-slate-700">
-                  Batch completion &amp; yield submission requires{' '}
-                  <span className="font-semibold text-slate-900">Weighing Operator, Supervisor, or Administrator</span> access.
-                </div>
-              )}
-
-              {isEditable && canWeigh && (
-                <div className="border border-slate-300 bg-white p-5 space-y-5">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div>
-                      <h2 className="text-base font-display font-semibold text-slate-900">
-                        Step 4B · Record Reconciled Yield &amp; Deduct Lot Inventory
-                      </h2>
-                      <p className="text-xs text-slate-600 mt-1">
-                        {allWeighed
-                          ? 'All raw materials weighed. Tap a yield preset or fine-adjust actual net weight, then submit to QA.'
-                          : 'Complete all ingredient weigh-outs in Step 2 before finalizing batch production.'}
-                      </p>
-                    </div>
-                    {!allWeighed && (
-                      <button
-                        type="button"
-                        onClick={() => setExecTab('terminal')}
-                        className="touch-key px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
-                      >
-                        Go to Scale Weighing ({totalLots - weighedLots} left)
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Touch Yield Entry */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-                    <div className="lg:col-span-5 border border-slate-300 bg-slate-50 p-4">
-                      <div className="text-xs text-slate-600">Actual Reconciled Yield</div>
-                      <div className="mt-1 flex items-baseline gap-2">
-                        <input
-                          type="number"
-                          step={weightUnit === 'g' ? '10' : '0.01'}
-                          min="0"
-                          value={actualYieldInput}
-                          onChange={(e) => setActualYieldInput(e.target.value)}
-                          className="w-40 bg-transparent font-mono tabular-nums text-4xl font-bold text-[#0047B3] focus:outline-none border-b border-slate-400 focus:border-[#0047B3] pb-1"
-                        />
-                        <span className="text-lg font-mono text-slate-600">{weightUnit}</span>
-                      </div>
-                      <div className="mt-2 text-xs font-mono text-slate-600">
-                        Target {formatWeight(selectedBatch.targetBatchSizeKg, weightUnit, 2)} · Variance{' '}
-                        {selectedBatch.targetBatchSizeKg > 0
-                          ? (
-                              (((displayToKg(Number(actualYieldInput) || 0, weightUnit)) -
-                                selectedBatch.targetBatchSizeKg) /
-                                selectedBatch.targetBatchSizeKg) *
-                              100
-                            ).toFixed(2)
-                          : '0.00'}
-                        %
-                      </div>
-                    </div>
-
-                    <div className="lg:col-span-7 space-y-2.5">
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                        <button
-                          type="button"
-                          onClick={() => setYieldPct(100)}
-                          className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold"
-                        >
-                          100% ({formatWeightNumber(selectedBatch.targetBatchSizeKg, weightUnit, 1)})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setYieldPct(selectedRecipe?.expectedYieldPct ?? 97)}
-                          className="touch-key py-2.5 bg-blue-50 hover:bg-blue-100 border border-[#0047B3]/40 rounded text-[#0047B3] font-semibold"
-                        >
-                          Spec {selectedRecipe?.expectedYieldPct ?? 97}%
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setYieldPct(95)}
-                          className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold"
-                        >
-                          95%
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setYieldPct(90)}
-                          className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold"
-                        >
-                          90%
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-4 gap-2 text-xs font-mono">
-                        {[-1.0, -0.1, 0.1, 1.0].map((d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            onClick={() => adjustYield(d)}
-                            className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold"
-                          >
-                            {d > 0 ? `+${formatWeight(d, weightUnit, 1)}` : formatWeight(d, weightUnit, 1)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!allWeighed || saving}
-                    onClick={handleCompleteBatch}
-                    className="touch-key w-full min-h-[56px] inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-[#047857] rounded disabled:opacity-40"
-                  >
-                    <ClipboardCheck className="w-5 h-5" />
-                    <span>
-                      Complete Batch &amp; Submit to QA ({actualYieldInput} {weightUnit})
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {selectedBatch.status === 'QA Review' && (
-                <div className="p-5 border border-amber-300 bg-amber-50 space-y-4">
-                  <div>
-                    <h2 className="text-base font-display font-semibold text-slate-900">
-                      Step 4 · {isTouchscreen ? 'Submitted to Quality Assurance' : 'QA Disposition & Dual-Signature Release'}
-                    </h2>
-                    <p className="text-xs text-slate-700 mt-0.5">
-                      {isTouchscreen ? (
-                        <>
-                          Batch weigh-outs and yield have been recorded. Finished lot{' '}
-                          <span className="font-mono font-semibold text-amber-800">
-                            {selectedBatch.finishedLotCode}
-                          </span>{' '}
-                          is awaiting QA Officer review and release in the PC App.
-                        </>
-                      ) : (
-                        <>
-                          Lot inventory has been deducted. Verify weigh-outs and release finished lot{' '}
-                          <span className="font-mono font-semibold text-amber-800">
-                            {selectedBatch.finishedLotCode}
-                          </span>.
-                        </>
-                      )}
-                    </p>
-                  </div>
-                  {!isTouchscreen && (
-                    canQaRelease ? (
-                    <>
-                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                        <input
-                          value={qaOfficer}
-                          onChange={(e) => setQaOfficer(e.target.value)}
-                          placeholder="Primary QA Officer"
-                          className="touch-key px-3 py-2 text-xs bg-white border border-slate-300 rounded text-slate-900"
-                        />
-                        <select
-                          value={qaSecondSigner}
-                          onChange={(e) => {
-                            const u = db.users.find((x) => x.name === e.target.value);
-                            setQaSecondSigner(e.target.value);
-                            if (u) setQaSecondRole(u.role);
-                          }}
-                          className="touch-key px-3 py-2 text-xs bg-white border border-slate-300 rounded text-slate-900"
-                        >
-                          {db.users
-                            .filter((u) => u.name !== qaOfficer)
-                            .map((u) => (
-                              <option key={u.id} value={u.name}>
-                                2nd Sig: {u.name} ({u.role})
-                              </option>
-                            ))}
-                        </select>
-                        <input
-                          value={qaNotes}
-                          onChange={(e) => setQaNotes(e.target.value)}
-                          placeholder="Release notes (container seals, tote count)..."
-                          className="touch-key sm:col-span-2 px-3 py-2 text-xs bg-white border border-slate-300 rounded text-slate-900 placeholder:text-slate-400"
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center justify-end gap-3">
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => handleQaDecision('Rejected')}
-                          className="touch-key px-5 py-3 text-xs font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded"
-                        >
-                          Reject / Quarantine Lot
-                        </button>
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => handleQaDecision('Released')}
-                          className="touch-key px-6 py-3 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded"
-                        >
-                          Approve &amp; Release Finished Lot
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="p-3 border border-amber-300 bg-white text-xs text-amber-900">
-                      Finished lot QA release or rejection requires{' '}
-                      <span className="font-semibold text-slate-900">QA Officer (Level 3)</span> or{' '}
-                      <span className="font-semibold text-slate-900">Administrator (Level 4)</span> access.
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {(selectedBatch.status === 'Released' ||
-                selectedBatch.status === 'Rejected' ||
-                selectedBatch.status === 'Cancelled') && (
-                <div className="p-5 border border-slate-300 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="space-y-1 text-xs">
-                    <div className="text-sm font-display font-semibold text-slate-900">
-                      Batch Execution Closed ({selectedBatch.status})
-                    </div>
-                    <div className="text-slate-600">
-                      Finished Lot <span className="font-mono font-semibold text-slate-900">{selectedBatch.finishedLotCode}</span> ·
-                      Yield{' '}
-                      <span className="font-mono font-semibold text-emerald-700">
-                        {selectedBatch.actualYieldKg !== undefined
-                          ? `${formatWeight(selectedBatch.actualYieldKg, weightUnit, 2)} (${selectedBatch.yieldVariancePct?.toFixed(2)}%)`
-                          : 'N/A'}
-                      </span>
-                      {selectedBatch.qaReleaseBy ? ` · Signed by ${selectedBatch.qaReleaseBy}` : ''}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleOpenBatchLabel}
-                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded"
-                    >
-                      <Printer className="w-4 h-4" />
-                      <span>Print Finished Label</span>
-                    </button>
-                    {!isTouchscreen && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenComplianceBmr(selectedBatch.id)}
-                        className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
-                      >
-                        <FileText className="w-4 h-4" />
-                        <span>Open BMR / COA</span>
-                      </button>
-                    )}
+                    <span className="font-semibold text-slate-900">All {totalLots} ingredients weighed and verified!</span>
                   </div>
                 </div>
               )}

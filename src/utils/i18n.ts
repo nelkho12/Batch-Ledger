@@ -17,6 +17,7 @@ export interface HudDictionary {
     scales: string;
     compliance: string;
     reports: string;
+    settings: string;
   };
   titles: {
     batches: string;
@@ -27,6 +28,7 @@ export interface HudDictionary {
     scales: string;
     compliance: string;
     reports: string;
+    settings: string;
   };
   actions: {
     startBatch: string;
@@ -55,7 +57,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Inventory',
       scales: 'Scales',
       compliance: 'Compliance',
-      reports: 'Reports'
+      reports: 'Reports',
+      settings: 'Display & UI'
     },
     titles: {
       batches: 'Touchscreen Execution · Recipe Instructions, Weighing & Collation',
@@ -65,7 +68,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Lot Inventory · FEFO Control, Raw Materials & Mass-Balance Ledger',
       scales: 'Scales & Calibration · Hardware Devices, LAN / Modbus & Check-Weights',
       compliance: 'Compliance & Audit · Batch Records, Recall & ERP Exchange',
-      reports: 'Production Report · Finished Output, Raw Material Consumption & Wastage'
+      reports: 'Production Report · Finished Output, Raw Material Consumption & Wastage',
+      settings: 'Touchscreen Display & UI · Screen Resolution, Scaling & Operator Layout'
     },
     actions: {
       startBatch: 'Start Batch Run',
@@ -92,7 +96,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Lager',
       scales: 'Waagen',
       compliance: 'Audit & BMR',
-      reports: 'Berichte'
+      reports: 'Berichte',
+      settings: 'Display & UI'
     },
     titles: {
       batches: 'Touchscreen-Terminal · Rezeptführung, Dosieren & Zusammenstellung',
@@ -102,7 +107,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Chargenbestand · FEFO-Steuerung & Massenbilanz',
       scales: 'Waagen & Kalibrierung · LAN / Modbus & Prüfgewichte',
       compliance: 'Compliance & Audit · Chargenprotokoll, Rückruf & ERP',
-      reports: 'Produktionsbericht · Ausbringung, Rohstoffverbrauch & Ausschuss'
+      reports: 'Produktionsbericht · Ausbringung, Rohstoffverbrauch & Ausschuss',
+      settings: 'Touchscreen-Anzeige & UI · Auflösung, Skalierung & Bedienlayout'
     },
     actions: {
       startBatch: 'Charge starten',
@@ -129,7 +135,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Stocks',
       scales: 'Balances',
       compliance: 'Conformité',
-      reports: 'Rapports'
+      reports: 'Rapports',
+      settings: 'Écran & UI'
     },
     titles: {
       batches: 'Terminal Tactile · Instructions Recette, Pesée & Collationnement',
@@ -139,7 +146,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Stock par Lot · Contrôle FEFO & Bilan Matière',
       scales: 'Balances & Calibration · Réseau LAN / Modbus & Certificats',
       compliance: 'Conformité & Audit · Dossier de Lot, Rappel & ERP',
-      reports: 'Rapport de Production · Sorties Produits Finis, Matières & Pertes'
+      reports: 'Rapport de Production · Sorties Produits Finis, Matières & Pertes',
+      settings: 'Écran Tactile & UI · Résolution, Mise à l’Échelle & Ergonomie'
     },
     actions: {
       startBatch: 'Lancer un Lot',
@@ -166,7 +174,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Inventario',
       scales: 'Básculas',
       compliance: 'Cumplimiento',
-      reports: 'Reportes'
+      reports: 'Reportes',
+      settings: 'Pantalla y UI'
     },
     titles: {
       batches: 'Terminal Táctil · Instrucciones de Receta, Pesaje y Colación',
@@ -176,7 +185,8 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       inventory: 'Inventario por Lote · Control FEFO y Balance de Masa',
       scales: 'Básculas y Calibración · LAN / Modbus y Certificados',
       compliance: 'Cumplimiento y Auditoría · BMR, Trazabilidad y ERP',
-      reports: 'Reporte de Producción · Salida Terminada, Materias Primas y Mermas'
+      reports: 'Reporte de Producción · Salida Terminada, Materias Primas y Mermas',
+      settings: 'Pantalla Táctil y UI · Resolución, Escala y Diseño Operativo'
     },
     actions: {
       startBatch: 'Iniciar Lote',

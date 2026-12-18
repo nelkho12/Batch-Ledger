@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   ArrowRight,
+  Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Edit3,
@@ -18,6 +20,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  X,
   XCircle
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -53,6 +56,20 @@ interface RecipesViewProps {
 
 const STAGES: IngredientStage[] = ['Dry Blend', 'Wet Emulsion', 'Finish & Inclusion'];
 const STATUS_FILTERS: ('All' | RecipeStatus)[] = ['All', 'Approved', 'Pending QA', 'Draft', 'Archived'];
+const CATEGORY_OPTIONS_STORAGE_KEY = 'batchledger_recipe_categories_v1';
+const CATEGORY_REMOVED_STORAGE_KEY = 'batchledger_recipe_categories_removed_v1';
+const DEFAULT_CATEGORY_OPTIONS = [
+  'Functional Snack Bars',
+  'Bakery & Premixes',
+  'Beverage & Hydration Mixes',
+  'Protein & Sports Nutrition',
+  'Dairy & Emulsions',
+  'Confectionery & Chocolates',
+  'Sauces, Dressings & Seasonings',
+  'Supplements & Nutraceuticals',
+  'Dry Blends & Powders',
+  'Syrups & Liquid Concentrates'
+];
 
 type DetailSubTab = 'spec' | 'versions' | 'approvals';
 
@@ -215,6 +232,166 @@ export function RecipesView({
   const [formRevision, setFormRevision] = useState('Rev 1.0');
   const [formStatus, setFormStatus] = useState<RecipeStatus>('Draft');
   const [formCategory, setFormCategory] = useState('Functional Snack Bars');
+  const [savedCategories, setSavedCategories] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(CATEGORY_OPTIONS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim());
+          return Array.from(new Set(cleaned));
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return DEFAULT_CATEGORY_OPTIONS;
+  });
+  const [removedCategories, setRemovedCategories] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(CATEGORY_REMOVED_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return Array.from(
+            new Set(
+              parsed
+                .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                .map((item) => item.trim().toLowerCase())
+            )
+          );
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [];
+  });
+  const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
+  const [editingCategoryOption, setEditingCategoryOption] = useState<string | null>(null);
+  const [editingCategoryDraft, setEditingCategoryDraft] = useState('');
+  const [newCategoryDraft, setNewCategoryDraft] = useState('');
+  const categoryPickerRef = useRef<HTMLDivElement | null>(null);
+
+  const persistRemovedCategories = (next: string[]) => {
+    const deduped = Array.from(new Set(next.map((c) => c.trim().toLowerCase()).filter(Boolean)));
+    setRemovedCategories(deduped);
+    try {
+      window.localStorage.setItem(CATEGORY_REMOVED_STORAGE_KEY, JSON.stringify(deduped));
+    } catch {
+      // Ignore storage write errors
+    }
+  };
+
+  const categoryOptions = useMemo(() => {
+    const removedSet = new Set(removedCategories.map((c) => c.toLowerCase()));
+    const merged = [...savedCategories];
+    const seen = new Set(merged.map((c) => c.toLowerCase()));
+    for (const r of db.recipes) {
+      const cat = r.category?.trim();
+      const key = cat?.toLowerCase();
+      if (cat && key && !seen.has(key) && !removedSet.has(key)) {
+        seen.add(key);
+        merged.push(cat);
+      }
+    }
+    return merged;
+  }, [savedCategories, removedCategories, db.recipes]);
+
+  const persistCategoryOptions = (next: string[]) => {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const item of next) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        deduped.push(trimmed);
+      }
+    }
+    setSavedCategories(deduped);
+    try {
+      window.localStorage.setItem(CATEGORY_OPTIONS_STORAGE_KEY, JSON.stringify(deduped));
+    } catch {
+      // Ignore storage write errors
+    }
+  };
+
+  const commitEditCategoryOption = () => {
+    if (!editingCategoryOption) return;
+    const oldVal = editingCategoryOption;
+    const newVal = editingCategoryDraft.trim();
+    if (!newVal) {
+      setEditingCategoryOption(null);
+      setEditingCategoryDraft('');
+      return;
+    }
+    const existsInSaved = savedCategories.some((c) => c.toLowerCase() === oldVal.toLowerCase());
+    const nextList = existsInSaved
+      ? savedCategories.map((c) => (c.toLowerCase() === oldVal.toLowerCase() ? newVal : c))
+      : [...savedCategories, newVal];
+    persistCategoryOptions(nextList);
+
+    const nextRemoved = removedCategories.filter((c) => c !== newVal.toLowerCase());
+    if (oldVal.toLowerCase() !== newVal.toLowerCase()) {
+      nextRemoved.push(oldVal.toLowerCase());
+    }
+    persistRemovedCategories(nextRemoved);
+
+    if (formCategory.trim().toLowerCase() === oldVal.toLowerCase()) {
+      setFormCategory(newVal);
+    }
+    setEditingCategoryOption(null);
+    setEditingCategoryDraft('');
+  };
+
+  const addCategoryOption = (rawValue: string, closeDropdown = false) => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    const alreadyExists = categoryOptions.some((c) => c.toLowerCase() === lower);
+    if (!alreadyExists) {
+      persistCategoryOptions([trimmed, ...savedCategories]);
+    }
+    if (removedCategories.includes(lower)) {
+      persistRemovedCategories(removedCategories.filter((c) => c !== lower));
+    }
+    setFormCategory(trimmed);
+    setNewCategoryDraft('');
+    if (closeDropdown) {
+      setCategoryDropdownOpen(false);
+    }
+  };
+
+  const addCurrentCategoryOption = () => {
+    addCategoryOption(formCategory, true);
+  };
+
+  const deleteCategoryOption = (optionToDelete: string) => {
+    const lower = optionToDelete.trim().toLowerCase();
+    persistCategoryOptions(savedCategories.filter((c) => c.toLowerCase() !== lower));
+    persistRemovedCategories([...removedCategories, lower]);
+    if (editingCategoryOption?.toLowerCase() === lower) {
+      setEditingCategoryOption(null);
+      setEditingCategoryDraft('');
+    }
+  };
+
+  useEffect(() => {
+    if (!categoryDropdownOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (categoryPickerRef.current && !categoryPickerRef.current.contains(event.target as Node)) {
+        setCategoryDropdownOpen(false);
+        setEditingCategoryOption(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [categoryDropdownOpen]);
+
   const [formBatchSize, setFormBatchSize] = useState('250');
   const [formYieldPct, setFormYieldPct] = useState('96.5');
   const [formShelfLife, setFormShelfLife] = useState('180');
@@ -291,6 +468,10 @@ export function RecipesView({
       ]);
       setFormChangeSummary('Initial master formulation release.');
     }
+    setCategoryDropdownOpen(false);
+    setEditingCategoryOption(null);
+    setEditingCategoryDraft('');
+    setNewCategoryDraft('');
     setFormError(null);
     setShowModal(true);
   };
@@ -1671,14 +1852,195 @@ export function RecipesView({
                     <option value="Archived">Archived</option>
                   </select>
                 </div>
-                <div>
+                <div ref={categoryPickerRef} className="relative">
                   <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
                   <input
                     required
                     value={formCategory}
-                    onChange={(e) => setFormCategory(e.target.value)}
-                    className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
+                    onFocus={() => setCategoryDropdownOpen(true)}
+                    onChange={(e) => {
+                      setFormCategory(e.target.value);
+                      if (!categoryDropdownOpen) setCategoryDropdownOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setCategoryDropdownOpen(false);
+                        setEditingCategoryOption(null);
+                      }
+                    }}
+                    placeholder="Select or type category"
+                    className="touch-key w-full pl-3 pr-9 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
                   />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategoryDropdownOpen((prev) => !prev);
+                      setEditingCategoryOption(null);
+                    }}
+                    title="Browse or edit category options"
+                    aria-label="Toggle category options"
+                    className="absolute right-1 top-[21px] h-[36px] w-7 flex items-center justify-center text-slate-500 hover:text-slate-800 rounded"
+                  >
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform ${categoryDropdownOpen ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+
+                  {categoryDropdownOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-300 rounded-md shadow-lg overflow-hidden">
+                      {formCategory.trim() &&
+                        !categoryOptions.some(
+                          (opt) => opt.toLowerCase() === formCategory.trim().toLowerCase()
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={addCurrentCategoryOption}
+                            className="w-full px-3 py-2 text-left text-xs font-medium text-[#0047B3] bg-blue-50/70 hover:bg-blue-100/80 border-b border-slate-200 flex items-center gap-1.5"
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">Add &ldquo;{formCategory.trim()}&rdquo; to options</span>
+                          </button>
+                        )}
+                      <ul className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+                        {categoryOptions.length === 0 ? (
+                          <li className="px-3 py-3 text-xs text-slate-500 text-center">
+                            No saved categories. Add a new option below.
+                          </li>
+                        ) : (
+                          categoryOptions.map((option) => {
+                            const isSelected =
+                              option.toLowerCase() === formCategory.trim().toLowerCase();
+                            const isEditingThis = editingCategoryOption === option;
+
+                            return (
+                              <li
+                                key={option}
+                                className={`flex items-center gap-1 px-2 py-1 text-sm ${
+                                  isSelected ? 'bg-blue-50 text-[#0047B3]' : 'text-slate-800 hover:bg-slate-50'
+                                }`}
+                              >
+                                {isEditingThis ? (
+                                  <div className="flex items-center gap-1 w-full py-0.5">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      value={editingCategoryDraft}
+                                      onChange={(e) => setEditingCategoryDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          commitEditCategoryOption();
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          setEditingCategoryOption(null);
+                                          setEditingCategoryDraft('');
+                                        }
+                                      }}
+                                      className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#0047B3] rounded bg-white text-slate-900 focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={commitEditCategoryOption}
+                                      title="Save option"
+                                      aria-label="Save option"
+                                      className="p-1 text-emerald-700 hover:bg-emerald-50 rounded"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingCategoryOption(null);
+                                        setEditingCategoryDraft('');
+                                      }}
+                                      title="Cancel edit"
+                                      aria-label="Cancel edit"
+                                      className="p-1 text-slate-500 hover:bg-slate-200 rounded"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFormCategory(option);
+                                        setCategoryDropdownOpen(false);
+                                        setEditingCategoryOption(null);
+                                      }}
+                                      className={`flex-1 text-left px-1.5 py-1.5 text-xs rounded truncate ${
+                                        isSelected ? 'font-semibold text-[#0047B3]' : 'text-slate-800'
+                                      }`}
+                                    >
+                                      {option}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingCategoryOption(option);
+                                        setEditingCategoryDraft(option);
+                                      }}
+                                      title={`Edit "${option}"`}
+                                      aria-label={`Edit ${option}`}
+                                      className="p-1 text-slate-400 hover:text-[#0047B3] hover:bg-slate-100 rounded shrink-0"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        deleteCategoryOption(option);
+                                      }}
+                                      title={`Delete "${option}"`}
+                                      aria-label={`Delete ${option}`}
+                                      className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded shrink-0"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </li>
+                            );
+                          })
+                        )}
+                      </ul>
+                      <div className="border-t border-slate-200 bg-slate-50 p-1.5 flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={newCategoryDraft}
+                          onChange={(e) => setNewCategoryDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              addCategoryOption(newCategoryDraft);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setNewCategoryDraft('');
+                              setCategoryDropdownOpen(false);
+                            }
+                          }}
+                          placeholder="Add new category..."
+                          className="flex-1 min-w-0 px-2 py-1 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => addCategoryOption(newCategoryDraft)}
+                          disabled={!newCategoryDraft.trim()}
+                          className="px-2 py-1 text-xs font-medium text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-40 flex items-center gap-1 shrink-0"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">

@@ -3,6 +3,7 @@ import {
   Calendar,
   Download,
   ExternalLink,
+  FileDown,
   Filter,
   Printer,
   RotateCcw,
@@ -15,6 +16,8 @@ import {
   formatKg,
   formatWeight
 } from '../utils/calculations';
+import { exportBmrPdf, exportCoaPdf } from '../utils/pdfExport';
+import { hasPermission } from '../utils/permissions';
 import {
   buildProductionReport,
   buildProductionReportCsv,
@@ -53,6 +56,7 @@ export function ProductionReportView({
   onOpenComplianceBmr
 }: ProductionReportViewProps) {
   const weightUnit = db.systemSettings?.weightUnit ?? 'kg';
+  const canExportCompliance = hasPermission(activeUser, 'action:complianceExport');
   const [datePreset, setDatePreset] = useState<ReportDatePreset>('all');
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
@@ -793,8 +797,8 @@ export function ProductionReportView({
                           <th className="py-3 px-4 text-right">Wastage</th>
                           <th className="py-3 px-4 text-right">Yield %</th>
                           <th className="py-3 px-4">Status</th>
-                          {onOpenComplianceBmr && (
-                            <th className="no-print py-3 px-4 text-right">BMR</th>
+                          {(onOpenComplianceBmr || canExportCompliance) && (
+                            <th className="no-print py-3 px-4 text-right">BMR / CoA</th>
                           )}
                         </tr>
                       </thead>
@@ -841,16 +845,66 @@ export function ProductionReportView({
                             <td className="py-3 px-4 whitespace-nowrap">
                               <StatusLabel status={b.status} />
                             </td>
-                            {onOpenComplianceBmr && (
+                            {(onOpenComplianceBmr || canExportCompliance) && (
                               <td className="no-print py-3 px-4 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenComplianceBmr(b.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
-                                >
-                                  <span>BMR</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </button>
+                                <div className="inline-flex items-center gap-1.5">
+                                  {canExportCompliance && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        title={`Download BMR PDF (${b.batchNumber})`}
+                                        onClick={() => {
+                                          const fullBatch = db.batches.find((item) => item.id === b.id);
+                                          if (!fullBatch) return;
+                                          const recipe = db.recipes.find((r) => r.id === fullBatch.recipeId);
+                                          exportBmrPdf({
+                                            batch: fullBatch,
+                                            recipe,
+                                            materials: db.materials,
+                                            lots: db.lots,
+                                            weightUnit,
+                                            exportedBy: activeUser.name
+                                          });
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded"
+                                      >
+                                        <FileDown className="w-3 h-3" />
+                                        <span>BMR PDF</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        title={`Download CoA PDF (${b.finishedLotCode})`}
+                                        onClick={() => {
+                                          const fullBatch = db.batches.find((item) => item.id === b.id);
+                                          if (!fullBatch) return;
+                                          const recipe = db.recipes.find((r) => r.id === fullBatch.recipeId);
+                                          exportCoaPdf({
+                                            batch: fullBatch,
+                                            recipe,
+                                            materials: db.materials,
+                                            lots: db.lots,
+                                            weightUnit,
+                                            exportedBy: activeUser.name
+                                          });
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded"
+                                      >
+                                        <FileDown className="w-3 h-3" />
+                                        <span>CoA PDF</span>
+                                      </button>
+                                    </>
+                                  )}
+                                  {onOpenComplianceBmr && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenComplianceBmr(b.id)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
+                                    >
+                                      <span>BMR</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             )}
                           </tr>

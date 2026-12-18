@@ -9,6 +9,7 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "weightUnit": { "type": "string", "enum": ["kg", "g"] },
+        "touchscreenSettings": { "type": "object", "description": "Touchscreen indicator resolution preset, fitting mode, UI scale, density, and operator layout settings." },
         "authSetupComplete": { "type": "boolean" },
         "updatedBy": { "type": "string", "maxLength": 120 },
         "updatedAtIso": { "type": "string", "maxLength": 40 },
@@ -53,7 +54,7 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lotCode": { "type": "string", "minLength": 1, "maxLength": 80 },
         "materialId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "supplierName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "supplierName": { "type": "string", "maxLength": 160 },
         "coaNumber": { "type": "string", "maxLength": 100 },
         "receivedDate": { "type": "string", "maxLength": 32 },
         "expiryDate": { "type": "string", "maxLength": 32 },
@@ -68,7 +69,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "lotCode", "materialId", "supplierName", "coaNumber", "receivedDate", "expiryDate", "qtyInitialKg", "qtyAvailableKg", "qtyReservedKg", "unitCostPerKg", "qaStatus", "storageZone", "createdAt", "updatedAt"]
+      "required": ["id", "ownerUid", "lotCode", "materialId", "coaNumber", "receivedDate", "expiryDate", "qtyInitialKg", "qtyAvailableKg", "qtyReservedKg", "unitCostPerKg", "qaStatus", "storageZone", "createdAt", "updatedAt"]
     },
     "Recipe": {
       "title": "Recipe",

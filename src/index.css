@@ -39,6 +39,27 @@
   transform: scale(0.98);
 }
 
+/* Touchscreen monitor density & high-contrast display overrides */
+.touchscreen-viewport[data-touch-density="compact"] .touch-key {
+  min-height: 36px;
+}
+
+.touchscreen-viewport[data-touch-density="glove"] .touch-key {
+  min-height: 54px;
+}
+
+.touchscreen-viewport[data-touch-contrast="high"] {
+  background-color: #e2e8f0;
+}
+
+.touchscreen-viewport[data-touch-contrast="high"] .border-slate-300 {
+  border-color: #475569;
+}
+
+.touchscreen-viewport[data-touch-contrast="high"] .border-slate-200 {
+  border-color: #94a3b8;
+}
+
 @keyframes hmi-blink-overdose-badge {
   0%, 48% {
     background-color: #dc2626;

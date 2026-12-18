@@ -24,6 +24,7 @@ import type {
   StepRecordStatus,
   StockMovement,
   SystemSettings,
+  TouchscreenUiSettings,
   UserGroupRole,
   WeightDisplayUnit,
   WorkstationUser
@@ -140,6 +141,12 @@ export const api = {
   logout: () =>
     requestJson<{ ok: boolean }>('/api/auth/logout', {
       method: 'POST'
+    }),
+
+  unlockKeypad: (data: { authUserId?: string; authPassword: string; batchId?: string }) =>
+    requestJson<{ ok: boolean; authorizedBy: string; role: UserGroupRole }>('/api/auth/unlock-keypad', {
+      method: 'POST',
+      body: JSON.stringify(data)
     }),
 
   createUser: (data: {
@@ -262,7 +269,10 @@ export const api = {
       })}`
     ),
 
-  updateSystemSettings: (data: { weightUnit: WeightDisplayUnit }) =>
+  updateSystemSettings: (data: {
+    weightUnit?: WeightDisplayUnit;
+    touchscreenSettings?: TouchscreenUiSettings;
+  }) =>
     requestJson<SystemSettings>('/api/system-settings', {
       method: 'PATCH',
       body: JSON.stringify(data)
@@ -311,12 +321,12 @@ export const api = {
   receiveLot: (data: {
     materialId: string;
     lotCode: string;
-    supplierName: string;
-    coaNumber: string;
+    supplierName?: string;
+    coaNumber?: string;
     receivedDate: string;
     expiryDate: string;
     qtyInitialKg: number;
-    unitCostPerKg: number;
+    unitCostPerKg?: number;
     qaStatus: QaStatus;
     storageZone: string;
     poReference?: string;
@@ -453,12 +463,14 @@ export const api = {
     data: {
       materialId: string;
       lotId: string;
-      actualWeighedKg: number;
+      actualWeighedKg?: number;
       verified: boolean;
       operator?: string;
       scaleId?: string;
       preWeighed?: boolean;
       operatorNotes?: string;
+      authUserId?: string;
+      authPassword?: string;
     }
   ) =>
     requestJson<BatchRun>(`/api/batches/${batchId}/weigh`, {
@@ -706,11 +718,11 @@ export const api = {
     ),
 
   importData: (data: {
-    kind: 'materials' | 'jobOrders';
+    kind: 'materials' | 'lots' | 'jobOrders';
     records: Record<string, unknown>[];
     operator: string;
   }) =>
-    requestJson<{ importedCount: number }>('/api/import', {
+    requestJson<{ importedCount: number; skippedCount?: number; errors?: string[] }>('/api/import', {
       method: 'POST',
       body: JSON.stringify(data)
     })
