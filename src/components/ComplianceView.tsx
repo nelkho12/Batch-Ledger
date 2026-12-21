@@ -18,6 +18,7 @@ import {
   kgToDisplay
 } from '../utils/calculations';
 import {
+  type CsvDateFormat,
   parseJobOrdersCsv,
   parseLotsCsv,
   parseMaterialsCsv
@@ -61,6 +62,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
   const [auditDate, setAuditDate] = useState('');
   const [importKind, setImportKind] = useState<'materials' | 'lots' | 'jobOrders'>('jobOrders');
   const [importFormat, setImportFormat] = useState<'json' | 'csv'>('csv');
+  const [csvDateFormat, setCsvDateFormat] = useState<CsvDateFormat>('DMY');
   const [importPayload, setImportPayload] = useState(
     'Recipe Code,Order Ref,Target Qty (kg),Batch Size Limit (kg),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales'
   );
@@ -1460,7 +1462,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                               ? `Recipe Code,Order Ref,Target Qty (${weightUnit}),Batch Size Limit (${weightUnit}),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales`
                               : importKind === 'lots'
                               ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
-                              : `SKU,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
+                              : `Material Code,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
                           );
                         } else {
                           setImportPayload(
@@ -1533,7 +1535,7 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                           ? `Recipe Code,Order Ref,Target Qty (${weightUnit}),Batch Size Limit (${weightUnit}),Production Line\nFRM-BAR-014,ERP-SAP-77190 (Whole Foods West),500,250,Station 01 - Micro & Bench Scales`
                           : kind === 'lots'
                           ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
-                          : `SKU,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
+                          : `Material Code,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,60`
                       );
                     } else {
                       setImportPayload(
@@ -1588,6 +1590,19 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                   <option value="materials">Raw Materials</option>
                   <option value="lots">Inventory Lots</option>
                 </select>
+                {importFormat === 'csv' && (importKind === 'lots' || importKind === 'jobOrders') && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+                    <span className="font-medium">Slash Date:</span>
+                    <select
+                      value={csvDateFormat}
+                      onChange={(e) => setCsvDateFormat(e.target.value as CsvDateFormat)}
+                      className="touch-key px-2 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                    >
+                      <option value="DMY">D/M/YYYY</option>
+                      <option value="MDY">M/D/YYYY</option>
+                    </select>
+                  </label>
+                )}
               </div>
             </div>
 
@@ -1646,10 +1661,10 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                         if (importFormat === 'csv') {
                           const parsedCsv =
                             importKind === 'lots'
-                              ? parseLotsCsv(importPayload, weightUnit)
+                              ? parseLotsCsv(importPayload, weightUnit, csvDateFormat)
                               : importKind === 'materials'
                               ? parseMaterialsCsv(importPayload, weightUnit)
-                              : parseJobOrdersCsv(importPayload, weightUnit);
+                              : parseJobOrdersCsv(importPayload, weightUnit, csvDateFormat);
                           if (parsedCsv.records.length === 0) {
                             throw new Error(parsedCsv.errors[0] || 'No valid CSV rows found.');
                           }

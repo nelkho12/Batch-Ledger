@@ -22,23 +22,33 @@ import {
 import {
   consumePendingDirtyDb,
   ensureAuthHydratedFromFirestore,
+  ensureBatchesForJobOrderLoaded,
+  ensureDocsLoaded,
   ensureWorkspaceHydratedFromFirestore,
+  fetchAllCollectionDocs,
   fetchJobOrderEvents,
   fetchPaginatedCollection,
   fetchRecipeHistory,
+  findLotByCodeInFirestore,
   FirebaseAuthError,
   flushDatabaseToFirestore,
-  runWithFirebaseContext
+  runWithFirebaseContext,
+  verifyFirebaseIdToken
 } from './server/firestoreSync.ts';
 import {
+  checkAuthRateLimit,
+  clearAuthFailures,
   hashPin,
   isEnvAdminConfigured,
   isSetupRequired,
+  issueKeypadGrantToken,
+  recordAuthFailure,
   revokeSessionToken,
   sanitizeDatabase,
   sanitizeUser,
   signSessionToken,
   verifyEnvAdminPasscode,
+  verifyKeypadGrantToken,
   verifyPin,
   verifySessionToken
 } from './server/auth.ts';
@@ -55,6 +65,7 @@ import {
   type PermissionKey
 } from './src/utils/permissions.ts';
 import { normalizeTouchscreenSettings } from './src/utils/touchscreenSettings.ts';
+import { isValidIsoDate } from './src/utils/csvImport.ts';
 import type {
   Allergen,
   AuditTrailEntry,
@@ -91,8 +102,224 @@ declare global {
     interface Request {
       authUser?: WorkstationUser;
       authToken?: string;
+      firebaseUid?: string;
     }
   }
+}
+
+function getClientIp(req: express.Request): string {
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function getFirebaseToken(req: express.Request): string {
+  const tokenHeader = req.headers['x-firebase-token'];
+  const rawToken = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+  return rawToken?.trim() || '';
+}
+
+function localTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function nextSeq(
+  db: ReturnType<typeof loadDatabase>,
+  key: 'batchSeq' | 'jobOrderSeq' | 'calSeq',
+  existingCodes: string[],
+  pattern: RegExp
+): number {
+  let maxParsed = 0;
+  for (const code of existingCodes) {
+    const match = code.match(pattern);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxParsed) maxParsed = n;
+    }
+  }
+  const current = db.systemSettings?.counters?.[key] ?? 0;
+  const next = Math.max(current, maxParsed, existingCodes.length) + 1;
+  db.systemSettings = {
+    weightUnit: db.systemSettings?.weightUnit ?? 'kg',
+    touchscreenSettings: normalizeTouchscreenSettings(db.systemSettings?.touchscreenSettings),
+    ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
+    ...(db.systemSettings?.updatedBy ? { updatedBy: db.systemSettings.updatedBy } : {}),
+    ...(db.systemSettings?.updatedAt ? { updatedAt: db.systemSettings.updatedAt } : {}),
+    counters: {
+      ...(db.systemSettings?.counters ?? {}),
+      [key]: next
+    }
+  };
+  return next;
+}
+
+function checkScaleEligibility(scale: ScaleDevice): string | null {
+  if (scale.calibrationStatus === 'Out of Tolerance') {
+    return `${scale.name} is Out of Tolerance and locked for regulated weighing until recalibrated.`;
+  }
+  const nowMs = Date.now();
+  const todayIso = localTodayIso();
+  if (scale.routineTestPlan?.nextRoutineTestDue) {
+    const dueMs = Date.parse(scale.routineTestPlan.nextRoutineTestDue);
+    if (Number.isFinite(dueMs) && dueMs < nowMs) {
+      return `${scale.name} routine verification test is overdue (due ${scale.routineTestPlan.nextRoutineTestDue.slice(0, 16).replace('T', ' ')}). Recalibrate before weighing.`;
+    }
+  }
+  if (scale.nextCalibrationDue) {
+    const nextCalStr = scale.nextCalibrationDue;
+    const calDueMs = /^\d{4}-\d{2}-\d{2}$/.test(nextCalStr)
+      ? Date.parse(`${nextCalStr}T23:59:59.999Z`)
+      : Date.parse(nextCalStr);
+    if (Number.isFinite(calDueMs) && calDueMs < nowMs) {
+      return `${scale.name} calibration is overdue (due ${nextCalStr}). Recalibrate before weighing.`;
+    }
+  }
+  if (scale.certificateExpiryDate && isValidIsoDate(scale.certificateExpiryDate) && scale.certificateExpiryDate < todayIso) {
+    return `${scale.name} calibration certificate expired on ${scale.certificateExpiryDate}. Recalibrate before weighing.`;
+  }
+  return null;
+}
+
+function verifyUserPinWithRateLimit(
+  db: ReturnType<typeof loadDatabase>,
+  req: express.Request,
+  authorizer: WorkstationUser,
+  pin: string,
+  entityRef: string,
+  actionLabel: string
+): { ok: true } | { ok: false; status: number; error: string } {
+  const ip = getClientIp(req);
+  const limit = checkAuthRateLimit('pin', authorizer.id, ip);
+  if (!limit.allowed) {
+    recordAudit(db, {
+      category: 'Data Exchange',
+      entityRef,
+      action: `${actionLabel} Blocked (Rate Limit)`,
+      details: `Locked out attempt for ${authorizer.name} (${authorizer.role}) from ${ip}.`,
+      operator: req.authUser?.name ?? authorizer.name
+    });
+    saveDatabase(db);
+    return { ok: false, status: 429, error: limit.error };
+  }
+
+  let valid = false;
+  if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
+    valid = verifyEnvAdminPasscode(pin);
+  } else if (authorizer.pinHash) {
+    valid = verifyPin(pin, authorizer.pinHash);
+  } else {
+    return {
+      ok: false,
+      status: 403,
+      error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
+    };
+  }
+
+  if (!valid) {
+    const failure = recordAuthFailure('pin', authorizer.id, ip);
+    recordAudit(db, {
+      category: 'Data Exchange',
+      entityRef,
+      action: `${actionLabel} Failed`,
+      details: `Invalid PIN for ${authorizer.name} (${authorizer.role}) from ${ip}.${failure.locked ? ' Account/workstation locked for 15 minutes.' : ''}`,
+      operator: req.authUser?.name ?? authorizer.name
+    });
+    saveDatabase(db);
+    return {
+      ok: false,
+      status: failure.locked ? 429 : 403,
+      error: failure.locked
+        ? 'Too many failed PIN attempts. Locked for 15 minutes.'
+        : 'Invalid password / PIN.'
+    };
+  }
+
+  clearAuthFailures('pin', authorizer.id);
+  return { ok: true };
+}
+
+function verifySecondSignerPin(
+  db: ReturnType<typeof loadDatabase>,
+  req: express.Request,
+  body: {
+    secondSigner?: string;
+    secondSignerUserId?: string;
+    secondSignerPassword?: string;
+  },
+  primaryUser: WorkstationUser,
+  required: boolean,
+  entityRef: string,
+  actionLabel: string
+):
+  | { ok: true; signer?: WorkstationUser }
+  | { ok: false; status: number; error: string } {
+  const hasSignerHint = Boolean(body.secondSignerUserId?.trim() || body.secondSigner?.trim() || body.secondSignerPassword?.trim());
+  if (!required && !hasSignerHint) {
+    return { ok: true };
+  }
+
+  const signerId = body.secondSignerUserId?.trim();
+  const signerName = body.secondSigner?.trim();
+  const signerPin = (body.secondSignerPassword ?? '').trim();
+
+  const signer = signerId
+    ? db.users.find((u) => u.id === signerId)
+    : signerName
+    ? db.users.find((u) => u.name.toLowerCase() === signerName.toLowerCase())
+    : undefined;
+
+  if (!signer) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Select a valid registered second signer account.'
+    };
+  }
+  if (signer.id === primaryUser.id) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Second signature must be executed by a different qualified user than the primary operator.'
+    };
+  }
+  if (!signerPin) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Second signer PIN is required for ${signer.name}.`
+    };
+  }
+  const canCoSign =
+    hasPermission(signer, 'action:overdoseRecalc') ||
+    hasPermission(signer, 'action:batchQaRelease') ||
+    hasPermission(signer, 'action:batchManage') ||
+    hasPermission(signer, 'action:jobDispatch');
+  if (!canCoSign) {
+    return {
+      ok: false,
+      status: 403,
+      error: `${signer.name} (${signer.role}) does not have permission to provide a regulated second signature.`
+    };
+  }
+
+  const pinCheck = verifyUserPinWithRateLimit(db, req, signer, signerPin, entityRef, actionLabel);
+  if (!pinCheck.ok) {
+    return pinCheck;
+  }
+  return { ok: true, signer };
+}
+
+function findLotEntry(
+  alloc: BatchRun['allocations'][number],
+  ref: { entryId?: string; lotId?: string }
+) {
+  if (ref.entryId) {
+    const byEntry = alloc.lotsUsed.find((l) => l.entryId === ref.entryId);
+    if (byEntry) return byEntry;
+  }
+  return alloc.lotsUsed.find((l) => l.lotId === ref.lotId);
 }
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -123,7 +350,9 @@ app.use('/api', async (req, res, next) => {
     return;
   }
 
+  let verifiedToken;
   try {
+    verifiedToken = await verifyFirebaseIdToken(firebaseToken);
     if (AUTH_LIGHT_PATHS.has(req.path)) {
       await ensureAuthHydratedFromFirestore(firebaseToken);
     } else {
@@ -136,6 +365,8 @@ app.use('/api', async (req, res, next) => {
     });
     return;
   }
+
+  req.firebaseUid = verifiedToken.uid;
 
   const runInsideContext = () => {
     const prevSnapshot = readRawDatabaseSnapshot();
@@ -163,7 +394,7 @@ app.use('/api', async (req, res, next) => {
   };
 
   try {
-    runWithFirebaseContext(firebaseToken, runInsideContext);
+    runWithFirebaseContext(firebaseToken, verifiedToken, runInsideContext);
   } catch (err) {
     const status = err instanceof FirebaseAuthError ? err.statusCode : 401;
     res.status(status).json({
@@ -179,7 +410,7 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const payload = verifySessionToken(token);
+  const payload = verifySessionToken(token, req.firebaseUid);
   if (!payload) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     return;
@@ -188,6 +419,10 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
   const user = db.users.find((u) => u.id === payload.userId);
   if (!user) {
     res.status(401).json({ error: 'User account no longer exists.' });
+    return;
+  }
+  if ((payload.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+    res.status(401).json({ error: 'Credentials were changed. Please sign in again.' });
     return;
   }
   req.authUser = user;
@@ -270,6 +505,7 @@ app.post('/api/auth/setup', (req, res) => {
         return;
       }
       user.pinHash = hashPin(raw);
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     }
   }
 
@@ -288,7 +524,7 @@ app.post('/api/auth/setup', (req, res) => {
   });
   saveDatabase(db);
 
-  const token = signSessionToken(loginUser);
+  const token = signSessionToken(loginUser, req.firebaseUid);
   res.status(201).json({ token, user: sanitizeUser(loginUser) });
 });
 
@@ -302,6 +538,14 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const db = loadDatabase();
+  const ip = getClientIp(req);
+  const lookupKey = body.userId?.trim() || body.badgeBarcode?.trim().toUpperCase() || 'unknown';
+  const preLimit = checkAuthRateLimit('login', lookupKey, ip);
+  if (!preLimit.allowed) {
+    res.status(429).json({ error: preLimit.error });
+    return;
+  }
+
   const user = body.userId
     ? db.users.find((u) => u.id === body.userId)
     : body.badgeBarcode
@@ -309,7 +553,26 @@ app.post('/api/auth/login', (req, res) => {
     : undefined;
 
   if (!user) {
-    res.status(401).json({ error: 'User or badge barcode not found.' });
+    const failure = recordAuthFailure('login', lookupKey, ip);
+    recordAudit(db, {
+      category: 'Data Exchange',
+      entityRef: lookupKey,
+      action: 'Terminal Login Failed',
+      details: `Unknown user/badge login attempt from ${ip}.${failure.locked ? ' Locked for 15 minutes.' : ''}`,
+      operator: 'Unauthenticated'
+    });
+    saveDatabase(db);
+    res.status(failure.locked ? 429 : 401).json({
+      error: failure.locked
+        ? 'Too many failed login attempts. Locked for 15 minutes.'
+        : 'User or badge barcode not found.'
+    });
+    return;
+  }
+
+  const userLimit = checkAuthRateLimit('login', user.id, ip);
+  if (!userLimit.allowed) {
+    res.status(429).json({ error: userLimit.error });
     return;
   }
 
@@ -326,11 +589,26 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (!valid) {
-    res.status(401).json({ error: 'Invalid PIN or passcode. Try again.' });
+    const failure = recordAuthFailure('login', user.id, ip);
+    recordAudit(db, {
+      category: 'Data Exchange',
+      entityRef: user.badgeBarcode,
+      action: 'Terminal Login Failed',
+      details: `Invalid PIN login attempt for ${user.name} (${user.role}) from ${ip}.${failure.locked ? ' Account locked for 15 minutes.' : ''}`,
+      operator: user.name
+    });
+    saveDatabase(db);
+    res.status(failure.locked ? 429 : 401).json({
+      error: failure.locked
+        ? 'Too many failed login attempts. Account locked for 15 minutes.'
+        : 'Invalid PIN or passcode. Try again.'
+    });
     return;
   }
 
-  const token = signSessionToken(user);
+  clearAuthFailures('login', user.id);
+  clearAuthFailures('login', lookupKey);
+  const token = signSessionToken(user, req.firebaseUid);
   res.json({ token, user: sanitizeUser(user) });
 });
 
@@ -347,10 +625,20 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
 
 // Verify authorized user password/PIN to unlock manual keypad weight entry
 app.post('/api/auth/unlock-keypad', requireAuth, (req, res) => {
-  const body = req.body as { authUserId?: string; authPassword?: string; batchId?: string };
+  const body = req.body as {
+    authUserId?: string;
+    authPassword?: string;
+    batchId?: string;
+    materialId?: string;
+    lotId?: string;
+  };
   const authPassword = (body.authPassword ?? '').trim();
   if (!authPassword) {
     res.status(400).json({ error: 'Password / PIN is required to unlock manual keypad entry.' });
+    return;
+  }
+  if (!body.batchId?.trim()) {
+    res.status(400).json({ error: 'Batch ID is required to issue a manual keypad unlock grant.' });
     return;
   }
 
@@ -378,34 +666,48 @@ app.post('/api/auth/unlock-keypad', requireAuth, (req, res) => {
     return;
   }
 
-  let passwordValid = false;
-  if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
-    passwordValid = verifyEnvAdminPasscode(authPassword);
-  } else if (authorizer.pinHash) {
-    passwordValid = verifyPin(authPassword, authorizer.pinHash);
-  } else {
-    res.status(403).json({
-      error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
-    });
+  const targetBatch = db.batches.find((b) => b.id === body.batchId);
+  const entityRef = targetBatch?.batchNumber ?? 'SCALE-STATION';
+
+  const pinCheck = verifyUserPinWithRateLimit(
+    db,
+    req,
+    authorizer,
+    authPassword,
+    entityRef,
+    'Manual Keypad Unlock'
+  );
+  if (!pinCheck.ok) {
+    res.status(pinCheck.status).json({ error: pinCheck.error });
     return;
   }
 
-  if (!passwordValid) {
-    res.status(403).json({ error: 'Invalid password / PIN. Keypad remains locked.' });
-    return;
-  }
+  const grant = issueKeypadGrantToken({
+    operatorId: req.authUser!.id,
+    authorizer,
+    batchId: body.batchId.trim(),
+    materialId: body.materialId?.trim() || undefined,
+    lotId: body.lotId?.trim() || undefined,
+    firebaseUid: req.firebaseUid
+  });
 
-  const targetBatch = body.batchId ? db.batches.find((b) => b.id === body.batchId) : undefined;
   recordAudit(db, {
     category: 'Weighing',
-    entityRef: targetBatch?.batchNumber ?? 'SCALE-STATION',
+    entityRef,
     action: 'Manual Keypad Unlocked',
-    details: `Manual weighing keypad unlocked · Authorized by ${authorizer.name} (${authorizer.role}).`,
-    operator: req.authUser?.name ?? authorizer.name
+    details: `Manual weighing keypad unlocked (expires ${grant.expiresAt}) · Authorized by ${authorizer.name} (${authorizer.role}).`,
+    operator: req.authUser!.name
   });
   saveDatabase(db);
 
-  res.json({ ok: true, authorizedBy: authorizer.name, role: authorizer.role });
+  res.json({
+    ok: true,
+    authorizedBy: authorizer.name,
+    role: authorizer.role,
+    grantToken: grant.token,
+    expiresAt: grant.expiresAt,
+    batchId: body.batchId.trim()
+  });
 });
 
 // Admin-only workstation user, role level & ticked function access management
@@ -501,31 +803,33 @@ app.patch('/api/users/:id', requirePerm('action:userAdmin'), (req, res) => {
     return;
   }
 
+  // Validate ALL fields before mutating ANY field
+  const nextBadge = body.badgeBarcode?.trim() ? body.badgeBarcode.trim().toUpperCase() : undefined;
+  if (nextBadge && db.users.some((u) => u.id !== id && u.badgeBarcode.toUpperCase() === nextBadge)) {
+    res.status(409).json({ error: `Badge ${nextBadge} is already in use.` });
+    return;
+  }
+  const nextPin = body.pin?.trim();
+  if (nextPin && nextPin.length < 4) {
+    res.status(400).json({ error: 'PIN must be at least 4 characters.' });
+    return;
+  }
+
   if (body.name?.trim()) user.name = body.name.trim();
   if (body.role) user.role = body.role;
   user.functionAccess = nextAccess;
   user.permissions = getPermissionLabels(nextAccess);
+  if (nextBadge) user.badgeBarcode = nextBadge;
+  if (nextPin) {
+    user.pinHash = hashPin(nextPin);
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+  }
 
-  if (body.badgeBarcode?.trim()) {
-    const nextBadge = body.badgeBarcode.trim().toUpperCase();
-    if (db.users.some((u) => u.id !== id && u.badgeBarcode.toUpperCase() === nextBadge)) {
-      res.status(409).json({ error: `Badge ${nextBadge} is already in use.` });
-      return;
-    }
-    user.badgeBarcode = nextBadge;
-  }
-  if (body.pin?.trim()) {
-    if (body.pin.trim().length < 4) {
-      res.status(400).json({ error: 'PIN must be at least 4 characters.' });
-      return;
-    }
-    user.pinHash = hashPin(body.pin.trim());
-  }
   recordAudit(db, {
     category: 'Data Exchange',
     entityRef: user.badgeBarcode,
     action: `User Access Updated (${user.role})`,
-    details: `Updated credentials and function ticks (${nextAccess.length} enabled) for ${user.name}.`,
+    details: `Updated credentials and function ticks (${nextAccess.length} enabled) for ${user.name}${nextPin ? ' (PIN rotated; existing sessions invalidated)' : ''}.`,
     operator: req.authUser!.name
   });
   saveDatabase(db);
@@ -742,6 +1046,7 @@ app.patch('/api/system-settings', requireAuth, (req, res) => {
     weightUnit: nextUnit,
     touchscreenSettings: nextTouchscreen,
     ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
+    ...(db.systemSettings?.counters ? { counters: db.systemSettings.counters } : {}),
     updatedBy: user.name,
     updatedAt: new Date().toISOString()
   };
@@ -977,12 +1282,24 @@ app.patch(
 );
 
 // Receive a new raw material inventory lot
-app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
-  const body = req.body as Partial<InventoryLot> & { poReference?: string; operator?: string };
+app.post('/api/lots', requirePerm('action:receiveLot'), async (req, res) => {
+  const body = req.body as Partial<InventoryLot> & { poReference?: string };
   if (!body.materialId || !body.lotCode?.trim() || !body.expiryDate) {
     res.status(400).json({
       error: 'Material, lot code, and expiry date are required.'
     });
+    return;
+  }
+
+  const expiryDate = String(body.expiryDate).trim();
+  if (!isValidIsoDate(expiryDate)) {
+    res.status(400).json({ error: 'Expiry date must be a valid calendar date in YYYY-MM-DD format.' });
+    return;
+  }
+
+  const receivedDate = body.receivedDate ? String(body.receivedDate).trim() : localTodayIso();
+  if (!isValidIsoDate(receivedDate)) {
+    res.status(400).json({ error: 'Received date must be a valid calendar date in YYYY-MM-DD format.' });
     return;
   }
 
@@ -992,6 +1309,16 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
     return;
   }
 
+  const normalizedCode = body.lotCode.trim().toUpperCase();
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    const existingCloud = await findLotByCodeInFirestore(firebaseToken, normalizedCode);
+    if (existingCloud) {
+      res.status(409).json({ error: `Lot code ${normalizedCode} already exists.` });
+      return;
+    }
+  }
+
   const db = loadDatabase();
   const material = db.materials.find((m) => m.id === body.materialId);
   if (!material) {
@@ -999,7 +1326,6 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
     return;
   }
 
-  const normalizedCode = body.lotCode.trim().toUpperCase();
   if (db.lots.some((l) => l.lotCode.toUpperCase() === normalizedCode)) {
     res.status(409).json({ error: `Lot code ${normalizedCode} already exists.` });
     return;
@@ -1012,9 +1338,17 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
       : body.qaStatus === 'Hold'
       ? 'Hold'
       : 'Quarantine';
-  const receivedDate = body.receivedDate || new Date().toISOString().slice(0, 10);
   const coaNumber = body.coaNumber?.trim() ? body.coaNumber.trim().toUpperCase() : 'N/A';
-  const parsedCost = Number(body.unitCostPerKg);
+
+  const rawCostProvided =
+    body.unitCostPerKg !== undefined &&
+    body.unitCostPerKg !== null &&
+    String(body.unitCostPerKg).trim() !== '';
+  const parsedCost = rawCostProvided ? Number(body.unitCostPerKg) : NaN;
+  const unitCostPerKg =
+    rawCostProvided && Number.isFinite(parsedCost) && parsedCost >= 0
+      ? parsedCost
+      : material.defaultUnitCostPerKg ?? 0;
 
   const newLot: InventoryLot = {
     id: makeId('lot'),
@@ -1023,11 +1357,11 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
     supplierName: body.supplierName?.trim() || '',
     coaNumber,
     receivedDate,
-    expiryDate: body.expiryDate,
+    expiryDate,
     qtyInitialKg: qtyKg,
     qtyAvailableKg: qtyKg,
     qtyReservedKg: 0,
-    unitCostPerKg: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0,
+    unitCostPerKg,
     qaStatus,
     qaVerifiedBy: qaStatus === 'Released' ? req.authUser!.name : undefined,
     qaNotes: body.qaNotes?.trim() || undefined,
@@ -1053,15 +1387,19 @@ app.post('/api/lots', requirePerm('action:receiveLot'), (req, res) => {
 });
 
 // Update lot QA status or perform an audited inventory adjustment
-app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), (req, res) => {
+app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     qaStatus?: QaStatus;
-    qaVerifiedBy?: string;
     qaNotes?: string;
     adjustDeltaKg?: number;
     adjustmentReason?: string;
   };
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'lots', [id]);
+  }
 
   const db = loadDatabase();
   const lot = db.lots.find((l) => l.id === id);
@@ -1070,31 +1408,54 @@ app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), (req, res) => {
     return;
   }
 
-  const material = db.materials.find((m) => m.id === lot.materialId);
-
-  if (body.qaStatus) {
+  const VALID_QA_STATUSES: QaStatus[] = ['Released', 'Quarantine', 'Hold'];
+  if (body.qaStatus !== undefined) {
+    if (!VALID_QA_STATUSES.includes(body.qaStatus)) {
+      res.status(400).json({ error: 'Invalid QA status. Must be Released, Quarantine, or Hold.' });
+      return;
+    }
     if (lot.qtyReservedKg > 0 && body.qaStatus !== 'Released') {
       res.status(400).json({
         error: `Cannot change status to ${body.qaStatus} while ${lot.qtyReservedKg.toFixed(3)} kg is reserved for an active batch.`
       });
       return;
     }
+  }
+
+  let hasDelta = false;
+  let delta = 0;
+  let nextQty = lot.qtyAvailableKg;
+  if (body.adjustDeltaKg !== undefined && String(body.adjustDeltaKg).trim() !== '') {
+    const rawDelta = Number(body.adjustDeltaKg);
+    if (!Number.isFinite(rawDelta)) {
+      res.status(400).json({ error: 'Adjustment quantity must be a finite number.' });
+      return;
+    }
+    if (rawDelta !== 0) {
+      hasDelta = true;
+      delta = roundKg(rawDelta);
+      nextQty = roundKg(lot.qtyAvailableKg + delta);
+      if (nextQty < lot.qtyReservedKg) {
+        res.status(400).json({
+          error: `Cannot reduce stock below reserved batch quantity (${lot.qtyReservedKg.toFixed(3)} kg).`
+        });
+        return;
+      }
+    }
+  }
+
+  const actorName = req.authUser!.name;
+  const material = db.materials.find((m) => m.id === lot.materialId);
+
+  if (body.qaStatus !== undefined) {
     lot.qaStatus = body.qaStatus;
-    lot.qaVerifiedBy = body.qaVerifiedBy?.trim() || lot.qaVerifiedBy || 'QA Officer';
+    lot.qaVerifiedBy = actorName;
     if (body.qaNotes !== undefined) {
       lot.qaNotes = body.qaNotes.trim();
     }
   }
 
-  if (body.adjustDeltaKg !== undefined && Number(body.adjustDeltaKg) !== 0) {
-    const delta = roundKg(Number(body.adjustDeltaKg));
-    const nextQty = roundKg(lot.qtyAvailableKg + delta);
-    if (nextQty < lot.qtyReservedKg) {
-      res.status(400).json({
-        error: `Cannot reduce stock below reserved batch quantity (${lot.qtyReservedKg.toFixed(3)} kg).`
-      });
-      return;
-    }
+  if (hasDelta) {
     lot.qtyAvailableKg = nextQty;
     addMovement(db, {
       type: delta < 0 ? 'Scrap / Waste' : 'QA Adjustment',
@@ -1105,7 +1466,7 @@ app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), (req, res) => {
       deltaKg: delta,
       balanceAfterKg: nextQty,
       referenceId: 'QA-ADJ',
-      operator: body.qaVerifiedBy?.trim() || 'QA Officer',
+      operator: actorName,
       notes: body.adjustmentReason?.trim() || 'Manual lot cycle-count / QA adjustment'
     });
   }
@@ -1310,6 +1671,7 @@ app.post('/api/recipes', requirePerm('action:recipeEdit'), (req, res) => {
         : 'Pending QA Approval',
     submittedForQaAt: requestedStatus === 'Pending QA' ? nowIso : undefined,
     submittedForQaBy: requestedStatus === 'Pending QA' ? actor.name : undefined,
+    submittedForQaById: requestedStatus === 'Pending QA' ? actor.id : undefined,
     approvalHistory: [initialHistory],
     versionHistory: []
   };
@@ -1343,11 +1705,30 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
     return;
   }
 
-  if (body.status === 'Approved' && recipe.status !== 'Approved' && !hasPermission(actor, 'action:recipeApprove')) {
-    res.status(403).json({
-      error: 'Only QA Officer or Administrator can approve a formulation for production.'
-    });
-    return;
+  if (body.status === 'Approved' && recipe.status !== 'Approved') {
+    if (!hasPermission(actor, 'action:recipeApprove')) {
+      res.status(403).json({
+        error: 'Only QA Officer or Administrator can approve a formulation for production.'
+      });
+      return;
+    }
+    if (recipe.status !== 'Pending QA') {
+      res.status(400).json({
+        error: `Submit formulation for QA review before approving (currently ${recipe.status}).`
+      });
+      return;
+    }
+    const isSelfApproval =
+      (recipe.submittedForQaById && recipe.submittedForQaById === actor.id) ||
+      (!recipe.submittedForQaById &&
+        recipe.submittedForQaBy &&
+        recipe.submittedForQaBy.toLowerCase() === actor.name.toLowerCase());
+    if (isSelfApproval) {
+      res.status(403).json({
+        error: 'Separation of duties: the submitter cannot approve their own formulation.'
+      });
+      return;
+    }
   }
 
   let nextIngredients: RecipeIngredient[] | undefined;
@@ -1456,6 +1837,7 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
   if (recipe.status === 'Pending QA' && prevStatus !== 'Pending QA') {
     recipe.submittedForQaAt = nowIso;
     recipe.submittedForQaBy = actor.name;
+    recipe.submittedForQaById = actor.id;
   }
 
   const historyAction: RecipeWorkflowAction =
@@ -1571,6 +1953,7 @@ app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), async (req
   recipe.approvedBy = 'Pending QA Approval';
   recipe.submittedForQaAt = undefined;
   recipe.submittedForQaBy = undefined;
+  recipe.submittedForQaById = undefined;
   recipe.updatedAt = nowIso.slice(0, 10);
 
   recipe.approvalHistory.unshift({
@@ -1649,14 +2032,26 @@ app.post('/api/recipes/:id/workflow', requireAuth, (req, res) => {
     historyAction = 'Submitted for QA';
     recipe.submittedForQaAt = nowIso;
     recipe.submittedForQaBy = actor.name;
+    recipe.submittedForQaById = actor.id;
     defaultComment = 'Submitted formulation revision for QA verification and release.';
   } else if (body.action === 'approve') {
     if (!hasPermission(actor, 'action:recipeApprove')) {
       res.status(403).json({ error: 'Permission denied: QA Officer or Administrator required to approve formulations.' });
       return;
     }
-    if (recipe.status !== 'Pending QA' && recipe.status !== 'Draft') {
-      res.status(400).json({ error: `Only Draft or Pending QA formulations can be approved (currently ${recipe.status}).` });
+    if (recipe.status !== 'Pending QA') {
+      res.status(400).json({ error: `Only Pending QA formulations can be approved (currently ${recipe.status}). Submit for QA first.` });
+      return;
+    }
+    const isSelfApproval =
+      (recipe.submittedForQaById && recipe.submittedForQaById === actor.id) ||
+      (!recipe.submittedForQaById &&
+        recipe.submittedForQaBy &&
+        recipe.submittedForQaBy.toLowerCase() === actor.name.toLowerCase());
+    if (isSelfApproval) {
+      res.status(403).json({
+        error: 'Separation of duties: the submitter cannot approve their own formulation.'
+      });
       return;
     }
     const sumPct = recipe.ingredients.reduce((acc, item) => acc + Number(item.percentage || 0), 0);
@@ -1777,13 +2172,21 @@ app.post('/api/job-orders', requirePerm('action:jobDispatch'), (req, res) => {
     return;
   }
 
-  const scheduledDate = body.scheduledDate || new Date().toISOString().slice(0, 10);
+  const scheduledDate = body.scheduledDate || localTodayIso();
   const dueDate = body.dueDate || addDaysIso(scheduledDate, 2);
   const validUntil = body.validUntil?.trim() || addDaysIso(dueDate, 7);
   const autoCancelExpired = body.autoCancelExpired ?? true;
   const dateStamp = scheduledDate.replace(/-/g, '').slice(2);
-  const seq = String(db.jobOrders.length + 1).padStart(2, '0');
+  const seq = String(
+    nextSeq(
+      db,
+      'jobOrderSeq',
+      db.jobOrders.map((j) => j.jobNumber),
+      /(\d+)$/
+    )
+  ).padStart(2, '0');
   const plannedBatchCount = Math.ceil(targetTotalQtyKg / batchSizeLimitKg);
+  const actorName = req.authUser!.name;
 
   const newJobOrder: JobOrder = {
     id: makeId('jo'),
@@ -1814,7 +2217,7 @@ app.post('/api/job-orders', requirePerm('action:jobDispatch'), (req, res) => {
         phase: 'Job Dispatch',
         action: 'Job Order Created',
         details: `Scheduled ${targetTotalQtyKg.toFixed(2)} kg (${plannedBatchCount} planned batch${plannedBatchCount > 1 ? 'es' : ''} ≤ ${batchSizeLimitKg.toFixed(0)} kg) for ${body.customerOrOrderRef.trim()}. Valid until ${validUntil}.`,
-        operator: body.supervisor.trim(),
+        operator: actorName,
         status: 'Completed'
       }
     ]
@@ -1893,15 +2296,22 @@ app.post('/api/job-orders/:id/spawn-batch', requirePerm('action:jobDispatch'), (
     }
   }
 
-  const plannedDate = body.plannedDate || jo.scheduledDate || new Date().toISOString().slice(0, 10);
+  const plannedDate = body.plannedDate || jo.scheduledDate || localTodayIso();
   const dateStamp = plannedDate.replace(/-/g, '').slice(2);
-  const seq = String(db.batches.length + 1).padStart(2, '0');
+  const seq = String(
+    nextSeq(
+      db,
+      'batchSeq',
+      db.batches.map((b) => b.batchNumber),
+      /(\d+)$/
+    )
+  ).padStart(2, '0');
   const shortCode = recipe.code.replace(/^FRM-/, '').replace(/-/g, '');
   const totalPlannedBatches = Math.max(
     existingBatches.length + 1,
     Math.ceil(jo.targetTotalQtyKg / jo.batchSizeLimitKg)
   );
-  const operator = body.leadOperator?.trim() || jo.supervisor;
+  const operator = req.authUser!.name;
   const preOp = body.preOpSanitationPassed ?? true;
 
   const newBatch: BatchRun = {
@@ -1956,41 +2366,102 @@ app.post('/api/job-orders/:id/spawn-batch', requirePerm('action:jobDispatch'), (
   res.status(201).json({ jobOrder: jo, batch: newBatch });
 });
 
-// Update Job Order Status (e.g. Complete or Cancel)
-app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), (req, res) => {
+// Update Job Order Status (e.g. Open, In Production, QA Hold, Completed, Cancelled; use /hold for On Hold)
+app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), async (req, res) => {
   const { id } = req.params;
-  const body = req.body as { status?: JobOrderStatus; operator?: string; notes?: string };
+  const body = req.body as { status?: JobOrderStatus; notes?: string };
+  const VALID_JOB_STATUSES: JobOrderStatus[] = [
+    'Open',
+    'In Production',
+    'On Hold',
+    'QA Hold',
+    'Completed',
+    'Cancelled'
+  ];
+  if (!body.status || !VALID_JOB_STATUSES.includes(body.status)) {
+    res.status(400).json({ error: 'Provide a valid job order status.' });
+    return;
+  }
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'jobOrders', [id]);
+    const linked = await ensureBatchesForJobOrderLoaded(firebaseToken, id);
+    const lotIds = linked.flatMap((b) =>
+      b.allocations.flatMap((a) => a.lotsUsed.map((l) => l.lotId))
+    );
+    if (lotIds.length > 0) {
+      await ensureDocsLoaded(firebaseToken, 'lots', lotIds);
+    }
+  }
+
   const db = loadDatabase();
   const jo = db.jobOrders.find((j) => j.id === id);
   if (!jo) {
     res.status(404).json({ error: 'Job order not found.' });
     return;
   }
-  if (!body.status) {
-    res.status(400).json({ error: 'Status is required.' });
+
+  if (body.status === 'On Hold' || jo.status === 'On Hold') {
+    res.status(400).json({
+      error: 'Use the /api/job-orders/:id/hold endpoint to place or release a job order hold.'
+    });
     return;
   }
-  if (
-    (body.status === 'On Hold' || jo.status === 'On Hold') &&
-    !hasPermission(req.authUser, 'action:jobHold')
-  ) {
-    res.status(403).json({
-      error: `Access denied for ${req.authUser?.name ?? 'current user'}. Required permission: action:jobHold.`
+  if (jo.status === 'Completed' || jo.status === 'Cancelled') {
+    res.status(400).json({
+      error: `Cannot change status of a ${jo.status} job order.`
     });
     return;
   }
 
-  jo.status = body.status;
+  const joBatches = db.batches.filter(
+    (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+  );
+  const op = req.authUser!.name;
+  const nowIso = new Date().toISOString();
+  const cancelledBatchNumbers: string[] = [];
+
   if (body.status === 'Completed') {
-    jo.completedAt = new Date().toISOString();
+    const activeBatches = joBatches.filter(
+      (b) => b.status === 'Planned' || b.status === 'In Progress'
+    );
+    if (activeBatches.length > 0) {
+      res.status(400).json({
+        error: `Finish or cancel remaining batch(es) before completing: ${activeBatches.map((b) => b.batchNumber).join(', ')}.`
+      });
+      return;
+    }
+    jo.completedAt = nowIso;
+  } else if (body.status === 'Cancelled') {
+    for (const batch of joBatches) {
+      if (batch.status === 'Planned' || batch.status === 'In Progress') {
+        for (const alloc of batch.allocations) {
+          for (const lotEntry of alloc.lotsUsed) {
+            const lot = db.lots.find((l) => l.id === lotEntry.lotId);
+            if (lot) {
+              lot.qtyReservedKg = Math.max(0, roundKg(lot.qtyReservedKg - lotEntry.allocatedKg));
+            }
+          }
+        }
+        batch.status = 'Cancelled';
+        cancelledBatchNumbers.push(batch.batchNumber);
+      }
+    }
   }
+
+  jo.status = body.status;
+  const cancelSuffix =
+    cancelledBatchNumbers.length > 0
+      ? ` Cancelled ${cancelledBatchNumbers.length} linked batch(es) and released stock reservations: ${cancelledBatchNumbers.join(', ')}.`
+      : '';
   appendJobEvent(db, jo.id, {
-    batchNumber: '—',
+    batchNumber: cancelledBatchNumbers[0] ?? '—',
     phase: 'Job Dispatch',
     action: `Job Order Status -> ${body.status}`,
-    details: body.notes?.trim() || `Job order marked as ${body.status}.`,
-    operator: body.operator?.trim() || jo.supervisor,
-    status: 'Completed'
+    details: `${body.notes?.trim() || `Job order marked as ${body.status}.`}${cancelSuffix}`,
+    operator: op,
+    status: body.status === 'Cancelled' ? 'Deviation' : 'Completed'
   });
 
   saveDatabase(db);
@@ -1998,15 +2469,20 @@ app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), (req,
 });
 
 // Place a Job Order On Hold (before or during weighing) or release Hold to resume
-app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) => {
+app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     action?: 'hold' | 'resume';
     reason?: string;
-    operator?: string;
   };
   const action = body.action === 'resume' ? 'resume' : 'hold';
   const rawReason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 350) : '';
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'jobOrders', [id]);
+    await ensureBatchesForJobOrderLoaded(firebaseToken, id);
+  }
 
   const db = loadDatabase();
   const jo = db.jobOrders.find((j) => j.id === id);
@@ -2020,7 +2496,7 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) =
   }
 
   const nowIso = new Date().toISOString();
-  const op = body.operator?.trim() || req.authUser?.name || jo.supervisor;
+  const op = req.authUser!.name;
   const linkedActiveBatches = db.batches.filter(
     (b) => b.jobOrderId === jo.id && (b.status === 'In Progress' || b.status === 'Planned')
   );
@@ -2046,10 +2522,12 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) =
     jo.holdReason = holdReason;
 
     for (const batch of linkedActiveBatches) {
-      batch.paused = true;
-      batch.pausedAt = nowIso;
-      batch.pausedBy = `${op} (Job Hold)`;
-      affectedBatchIds.push(batch.id);
+      if (!batch.paused) {
+        batch.paused = true;
+        batch.pausedAt = nowIso;
+        batch.pausedBy = `${op} (Job Hold)`;
+        affectedBatchIds.push(batch.id);
+      }
     }
 
     appendJobEvent(db, jo.id, {
@@ -2070,7 +2548,7 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) =
       entityRef: jo.jobNumber,
       action: 'Job Order Placed On Hold',
       details: `Placed ${jo.jobNumber} On Hold from ${prevStatus}. Reason: ${holdReason}${
-        affectedBatchIds.length > 0 ? ` Paused batches: ${linkedActiveBatches.map((b) => b.batchNumber).join(', ')}.` : ''
+        affectedBatchIds.length > 0 ? ` Paused batches: ${linkedActiveBatches.filter((b) => affectedBatchIds.includes(b.id)).map((b) => b.batchNumber).join(', ')}.` : ''
       }`,
       operator: op
     });
@@ -2098,7 +2576,7 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) =
     delete jo.previousStatus;
 
     for (const batch of linkedActiveBatches) {
-      if (batch.paused && (!batch.pausedBy || batch.pausedBy.includes('(Job Hold)'))) {
+      if (batch.paused && Boolean(batch.pausedBy?.includes('(Job Hold)'))) {
         batch.paused = false;
         delete batch.pausedAt;
         delete batch.pausedBy;
@@ -2135,20 +2613,17 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) =
 
 function verifyFinishJobOrderAuth(
   db: ReturnType<typeof loadDatabase>,
+  req: express.Request,
   reqUser: WorkstationUser | undefined,
-  body: { authUserId?: string; authPassword?: string; requireAuthPassword?: boolean }
-): { ok: true; authorizer?: WorkstationUser } | { ok: false; status: number; error: string } {
-  const mustVerify = body.requireAuthPassword === true || body.authPassword !== undefined;
-  if (!mustVerify) {
-    return { ok: true };
-  }
-
+  body: { authUserId?: string; authPassword?: string },
+  entityRef: string
+): { ok: true; authorizer: WorkstationUser } | { ok: false; status: number; error: string } {
   const authPassword = typeof body.authPassword === 'string' ? body.authPassword.trim() : '';
   if (!authPassword) {
     return {
       ok: false,
       status: 400,
-      error: 'Password / PIN is required to finish and fulfill this job order.'
+      error: 'Password / PIN sign-off is required to complete or fulfill this record.'
     };
   }
 
@@ -2177,25 +2652,16 @@ function verifyFinishJobOrderAuth(
     };
   }
 
-  let passwordValid = false;
-  if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
-    passwordValid = verifyEnvAdminPasscode(authPassword);
-  } else if (authorizer.pinHash) {
-    passwordValid = verifyPin(authPassword, authorizer.pinHash);
-  } else {
-    return {
-      ok: false,
-      status: 403,
-      error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
-    };
-  }
-
-  if (!passwordValid) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Invalid password / PIN. Action was not processed.'
-    };
+  const pinCheck = verifyUserPinWithRateLimit(
+    db,
+    req,
+    authorizer,
+    authPassword,
+    entityRef,
+    'Finish Sign-Off Authorization'
+  );
+  if (!pinCheck.ok) {
+    return pinCheck;
   }
 
   return { ok: true, authorizer };
@@ -2232,7 +2698,7 @@ function findNextActiveBatch(
 }
 
 // Fulfill / Finish a Job Order once its active batches are weighed (QA Review / Released)
-app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
+app.post('/api/job-orders/:id/fulfill', requireAuth, async (req, res) => {
   const user = req.authUser;
   if (!user || (!hasPermission(user, 'action:weigh') && !hasPermission(user, 'action:jobDispatch'))) {
     res.status(403).json({
@@ -2243,13 +2709,24 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
 
   const { id } = req.params;
   const body = req.body as {
-    operator?: string;
     notes?: string;
     allowPartial?: boolean;
     authUserId?: string;
     authPassword?: string;
-    requireAuthPassword?: boolean;
   };
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'jobOrders', [id]);
+    const linked = await ensureBatchesForJobOrderLoaded(firebaseToken, id);
+    const lotIds = linked.flatMap((b) =>
+      b.allocations.flatMap((a) => a.lotsUsed.map((l) => l.lotId))
+    );
+    if (lotIds.length > 0) {
+      await ensureDocsLoaded(firebaseToken, 'lots', lotIds);
+    }
+  }
+
   const db = loadDatabase();
   const jo = db.jobOrders.find((j) => j.id === id);
   if (!jo) {
@@ -2267,7 +2744,7 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
     return;
   }
 
-  const authCheck = verifyFinishJobOrderAuth(db, user, body);
+  const authCheck = verifyFinishJobOrderAuth(db, req, user, body, jo.jobNumber);
   if (!authCheck.ok) {
     res.status(authCheck.status).json({ error: authCheck.error });
     return;
@@ -2310,11 +2787,30 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
     return;
   }
 
+  const cancelledBatchNumbers: string[] = [];
+  if (unfinishedBatches.length > 0 && body.allowPartial) {
+    for (const batch of unfinishedBatches) {
+      for (const alloc of batch.allocations) {
+        for (const lotEntry of alloc.lotsUsed) {
+          const lot = db.lots.find((l) => l.id === lotEntry.lotId);
+          if (lot) {
+            lot.qtyReservedKg = Math.max(0, roundKg(lot.qtyReservedKg - lotEntry.allocatedKg));
+          }
+        }
+      }
+      batch.status = 'Cancelled';
+      cancelledBatchNumbers.push(batch.batchNumber);
+    }
+  }
+
   const nowIso = new Date().toISOString();
-  const op = body.operator?.trim() || user.name || jo.supervisor;
-  const authNote = authCheck.authorizer
-    ? ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`
-    : '';
+  const op = user.name;
+  const authNote = ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`;
+  const completedBatchCount = joBatches.length - cancelledBatchNumbers.length;
+  const partialNote =
+    cancelledBatchNumbers.length > 0
+      ? ` Cancelled ${cancelledBatchNumbers.length} unfinished batch(es) and released stock reservations: ${cancelledBatchNumbers.join(', ')}.`
+      : '';
   jo.status = 'Completed';
   jo.completedAt = nowIso;
 
@@ -2324,8 +2820,8 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
     action: 'Job Order Fulfilled & Finished',
     details: `${
       body.notes?.trim() ||
-      `Job order ${jo.jobNumber} fulfilled by ${op} (${joBatches.length} batch${joBatches.length === 1 ? '' : 'es'} completed).`
-    }${authNote}`,
+      `Job order ${jo.jobNumber} fulfilled by ${op} (${completedBatchCount} batch${completedBatchCount === 1 ? '' : 'es'} completed).`
+    }${partialNote}${authNote}`,
     operator: op,
     status: 'Completed'
   });
@@ -2334,7 +2830,7 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
     category: 'Production Step',
     entityRef: jo.jobNumber,
     action: 'Job Order Fulfilled & Finished',
-    details: `Marked ${jo.jobNumber} Completed (${joBatches.length} batch${joBatches.length === 1 ? '' : 'es'} finished).${authNote}`,
+    details: `Marked ${jo.jobNumber} Completed (${completedBatchCount} batch${completedBatchCount === 1 ? '' : 'es'} finished).${partialNote}${authNote}`,
     operator: op
   });
 
@@ -2347,13 +2843,14 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
 
   res.json({
     jobOrder: jo,
+    cancelledBatchNumbers,
     nextBatchId: nextBatch?.id ?? null,
     nextJobOrderId: nextJobOrder?.id ?? null
   });
 });
 
 // Start / Plan a new production batch with FEFO lot allocation & inventory reservation
-app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
+app.post('/api/batches', requirePerm('action:batchManage'), async (req, res) => {
   const body = req.body as {
     recipeId?: string;
     jobOrderId?: string;
@@ -2366,12 +2863,39 @@ app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
     customAllocations?: { materialId: string; lotsUsed: { lotId: string; allocatedKg: number }[] }[];
   };
 
-  if (!body.recipeId || !body.leadOperator?.trim()) {
-    res.status(400).json({ error: 'Formulation and lead operator are required.' });
+  if (!body.recipeId) {
+    res.status(400).json({ error: 'Formulation is required.' });
     return;
   }
 
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    if (body.jobOrderId) {
+      await ensureDocsLoaded(firebaseToken, 'jobOrders', [body.jobOrderId]);
+    }
+    const customLotIds =
+      body.customAllocations?.flatMap((c) => c.lotsUsed.map((l) => l.lotId)) ?? [];
+    if (customLotIds.length > 0) {
+      await ensureDocsLoaded(firebaseToken, 'lots', customLotIds);
+    }
+  }
+
   const db = loadDatabase();
+  const linkedJo = body.jobOrderId ? db.jobOrders.find((j) => j.id === body.jobOrderId) : undefined;
+  if (body.jobOrderId && !linkedJo) {
+    res.status(404).json({ error: 'Linked job order not found.' });
+    return;
+  }
+  if (
+    linkedJo &&
+    (linkedJo.status === 'On Hold' || linkedJo.status === 'Completed' || linkedJo.status === 'Cancelled')
+  ) {
+    res.status(400).json({
+      error: `Cannot create a batch for job order ${linkedJo.jobNumber} while it is ${linkedJo.status}.`
+    });
+    return;
+  }
+
   const recipe = db.recipes.find((r) => r.id === body.recipeId);
   if (!recipe) {
     res.status(404).json({ error: 'Selected formulation not found.' });
@@ -2413,12 +2937,19 @@ app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
     }
   }
 
-  const plannedDate = body.plannedDate || new Date().toISOString().slice(0, 10);
+  const plannedDate = body.plannedDate || localTodayIso();
   const dateStamp = plannedDate.replace(/-/g, '').slice(2);
-  const seq = String(db.batches.length + 1).padStart(2, '0');
+  const seq = String(
+    nextSeq(
+      db,
+      'batchSeq',
+      db.batches.map((b) => b.batchNumber),
+      /(\d+)$/
+    )
+  ).padStart(2, '0');
   const shortCode = recipe.code.replace(/^FRM-/, '').replace(/-/g, '');
   const preOp = body.preOpSanitationPassed ?? true;
-  const linkedJo = body.jobOrderId ? db.jobOrders.find((j) => j.id === body.jobOrderId) : undefined;
+  const operatorName = req.authUser!.name;
 
   const newBatch: BatchRun = {
     id: makeId('bat'),
@@ -2432,13 +2963,13 @@ app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
     recipeRevision: recipe.revision,
     status: 'In Progress',
     productionLine: body.productionLine?.trim() || 'Station 01 - Micro & Bench Scales',
-    leadOperator: body.leadOperator.trim(),
+    leadOperator: operatorName,
     plannedDate,
     startedAt: new Date().toISOString(),
     targetBatchSizeKg,
     allergensDeclared: computeRecipeAllergens(recipe, db.materials),
     allocations,
-    stepRecords: buildBatchStepRecords(recipe, body.leadOperator.trim(), preOp),
+    stepRecords: buildBatchStepRecords(recipe, operatorName, preOp),
     ccpLogs: [],
     preOpSanitationPassed: preOp,
     allergenCleanVerified: body.allergenCleanVerified ?? true,
@@ -2455,7 +2986,7 @@ app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
       phase: 'Job Dispatch',
       action: 'Batch Spawned & FEFO Reserved',
       details: `Started ${newBatch.batchNumber} (${targetBatchSizeKg.toFixed(2)} kg).`,
-      operator: body.leadOperator.trim(),
+      operator: operatorName,
       status: 'Completed'
     });
   }
@@ -2465,7 +2996,7 @@ app.post('/api/batches', requirePerm('action:batchManage'), (req, res) => {
     entityRef: newBatch.batchNumber,
     action: 'Batch Run Created',
     details: `${newBatch.recipeName} (${targetBatchSizeKg.toFixed(2)} kg) started.`,
-    operator: body.leadOperator.trim()
+    operator: operatorName
   });
 
   saveDatabase(db);
@@ -2502,7 +3033,7 @@ app.patch('/api/batches/:id/steps/:stepId', requirePerm('action:weigh'), (req, r
 
   step.actualObservation = body.actualObservation?.trim() ?? step.actualObservation;
   step.status = body.status || 'Completed';
-  step.operator = body.operator?.trim() || batch.leadOperator;
+  step.operator = req.authUser!.name;
   step.recordedAt = new Date().toISOString();
   if (body.notes !== undefined) {
     step.notes = body.notes.trim();
@@ -2527,11 +3058,13 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   const body = req.body as {
     materialId?: string;
     lotId?: string;
+    entryId?: string;
     actualWeighedKg?: number;
     verified?: boolean;
-    operator?: string;
     scaleId?: string;
     preWeighed?: boolean;
+    entryMethod?: 'scale' | 'manual';
+    keypadGrantToken?: string;
     operatorNotes?: string;
     authUserId?: string;
     authPassword?: string;
@@ -2563,13 +3096,13 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     return;
   }
 
-  const lotEntry = alloc.lotsUsed.find((l) => l.lotId === body.lotId);
+  const lotEntry = findLotEntry(alloc, body);
   if (!lotEntry) {
     res.status(404).json({ error: 'Allocated lot not found in batch.' });
     return;
   }
 
-  const op = body.operator?.trim() || req.authUser?.name || batch.leadOperator;
+  const op = req.authUser!.name;
   const shouldVerify = body.verified ?? true;
   const requiresReweighPassword = !shouldVerify || lotEntry.verified;
   let authorizerLabel = '';
@@ -2606,20 +3139,16 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
       return;
     }
 
-    let passwordValid = false;
-    if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
-      passwordValid = verifyEnvAdminPasscode(authPassword);
-    } else if (authorizer.pinHash) {
-      passwordValid = verifyPin(authPassword, authorizer.pinHash);
-    } else {
-      res.status(403).json({
-        error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
-      });
-      return;
-    }
-
-    if (!passwordValid) {
-      res.status(403).json({ error: 'Invalid password / PIN. Re-weigh authorization denied.' });
+    const pinCheck = verifyUserPinWithRateLimit(
+      db,
+      req,
+      authorizer,
+      authPassword,
+      batch.batchNumber,
+      'Re-Weigh Authorization'
+    );
+    if (!pinCheck.ok) {
+      res.status(pinCheck.status).json({ error: pinCheck.error });
       return;
     }
 
@@ -2686,17 +3215,55 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   }
 
   const actualKg = roundKg(Number(body.actualWeighedKg));
-  if (!Number.isFinite(actualKg) || actualKg < 0) {
-    res.status(400).json({ error: 'Weighed quantity must be a valid non-negative number.' });
+  if (!Number.isFinite(actualKg) || actualKg <= 0) {
+    res.status(400).json({ error: 'Weighed quantity must be greater than 0 kg.' });
     return;
   }
 
   const isPreWeighed = Boolean(body.preWeighed);
+  const isManualEntry =
+    body.entryMethod === 'manual' || (!isPreWeighed && !body.scaleId);
+
+  if (isManualEntry) {
+    const grant = verifyKeypadGrantToken(body.keypadGrantToken, {
+      operatorId: req.authUser!.id,
+      batchId: batch.id,
+      materialId: alloc.materialId,
+      lotId: lotEntry.lotId,
+      firebaseUid: req.firebaseUid
+    });
+    if (!grant) {
+      res.status(403).json({
+        error: 'Manual weight entry requires a valid, unexpired keypad unlock grant for this batch and component.'
+      });
+      return;
+    }
+    authorizerLabel = `${authorizerLabel} · Keypad granted by ${grant.authorizedBy}`;
+  }
+
   const scaleObj =
     !isPreWeighed && body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
-  if (scaleObj && scaleObj.calibrationStatus === 'Out of Tolerance') {
+  if (!isPreWeighed && body.scaleId && !scaleObj) {
+    res.status(404).json({ error: 'Selected weighing scale not found.' });
+    return;
+  }
+  if (scaleObj) {
+    const scaleErr = checkScaleEligibility(scaleObj);
+    if (scaleErr) {
+      res.status(400).json({ error: scaleErr });
+      return;
+    }
+  }
+
+  // Enforce tolerance window on the server
+  const tolerancePct = Number.isFinite(alloc.tolerancePct) && alloc.tolerancePct > 0 ? alloc.tolerancePct : 0.5;
+  const tolKg = roundKg(lotEntry.allocatedKg * (tolerancePct / 100));
+  const varianceKg = roundKg(actualKg - lotEntry.allocatedKg);
+  const isOutOfTolerance = Math.abs(varianceKg) > Math.max(tolKg, 0.001) + 0.0005;
+  const notesTrimmed = body.operatorNotes?.trim() || '';
+  if (isOutOfTolerance && notesTrimmed.length < 5) {
     res.status(400).json({
-      error: `${scaleObj.name} is Out of Tolerance and locked for regulated weighing until recalibrated.`
+      error: `Weight ${actualKg.toFixed(3)} kg is outside tolerance (±${tolerancePct}% / ±${tolKg.toFixed(3)} kg around ${lotEntry.allocatedKg.toFixed(3)} kg). Enter a deviation reason (at least 5 characters) to record.`
     });
     return;
   }
@@ -2710,7 +3277,7 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   lotEntry.verifiedBy = op;
   lotEntry.preWeighed = isPreWeighed;
   if (body.operatorNotes !== undefined) {
-    lotEntry.operatorNotes = body.operatorNotes.trim() || undefined;
+    lotEntry.operatorNotes = notesTrimmed || undefined;
   }
   if (!isPreWeighed && body.scaleId) {
     lotEntry.scaleId = body.scaleId;
@@ -2725,8 +3292,12 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   );
   const weighStep = batch.stepRecords.find((s) => s.phase === 'Ingredient Weighing');
   if (weighStep) {
-    weighStep.actualObservation = `${verifiedLots} of ${totalLots} allocated lots weighed & verified`;
-    weighStep.status = verifiedLots === totalLots ? 'Completed' : 'In Progress';
+    weighStep.actualObservation = `${verifiedLots} of ${totalLots} allocated lots weighed & verified${isOutOfTolerance ? ' (deviation recorded)' : ''}`;
+    weighStep.status = isOutOfTolerance
+      ? 'Deviation'
+      : verifiedLots === totalLots
+      ? 'Completed'
+      : 'In Progress';
     weighStep.operator = op;
     weighStep.recordedAt = new Date().toISOString();
   }
@@ -2738,6 +3309,9 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     ? ' [Pre-Weighed Bag]'
     : scaleObj
     ? ` on ${scaleObj.name}`
+    : ' [Manual Entry]';
+  const tolTag = isOutOfTolerance
+    ? ` [OUT OF TOLERANCE: ${varianceKg >= 0 ? '+' : ''}${varianceKg.toFixed(3)} kg vs ±${tolKg.toFixed(3)} kg]`
     : '';
   const noteLabel = lotEntry.operatorNotes ? ` — Note: "${lotEntry.operatorNotes}"` : '';
   const reweighPrefix = wasAlreadyVerified
@@ -2747,17 +3321,17 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   appendJobEvent(db, batch.jobOrderId, {
     batchNumber: batch.batchNumber,
     phase: 'Ingredient Weighing',
-    action: `${wasAlreadyVerified ? 'Re-weighed' : isPreWeighed ? 'Verified Pre-Weighed Bag' : 'Weighed'} ${alloc.materialName} (${lotEntry.lotCode})`,
-    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> ${actualKg.toFixed(3)} kg${scaleLabel} (${verifiedLots}/${totalLots} verified)${authorizerLabel}.${noteLabel}`,
+    action: `${wasAlreadyVerified ? 'Re-weighed' : isPreWeighed ? 'Verified Pre-Weighed Bag' : 'Weighed'} ${alloc.materialName} (${lotEntry.lotCode})${isOutOfTolerance ? ' [Deviation]' : ''}`,
+    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> ${actualKg.toFixed(3)} kg${scaleLabel}${tolTag} (${verifiedLots}/${totalLots} verified)${authorizerLabel}.${noteLabel}`,
     operator: op,
-    status: 'Completed'
+    status: isOutOfTolerance ? 'Deviation' : 'Completed'
   });
 
   recordAudit(db, {
     category: 'Weighing',
     entityRef: batch.batchNumber,
-    action: `${wasAlreadyVerified ? 'Re-weighed' : 'Confirmed'} ${alloc.materialName} (${lotEntry.lotCode})`,
-    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> Actual ${actualKg.toFixed(3)} kg${scaleLabel}${authorizerLabel}${noteLabel}`,
+    action: `${wasAlreadyVerified ? 'Re-weighed' : 'Confirmed'} ${alloc.materialName} (${lotEntry.lotCode})${isOutOfTolerance ? ' [Deviation]' : ''}`,
+    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> Actual ${actualKg.toFixed(3)} kg${scaleLabel}${tolTag}${authorizerLabel}${noteLabel}`,
     operator: op
   });
 
@@ -2833,10 +3407,12 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
   const body = req.body as {
     materialId?: string;
     lotId?: string;
+    entryId?: string;
     partialKg?: number;
     nextLotId?: string;
-    operator?: string;
     scaleId?: string;
+    entryMethod?: 'scale' | 'manual';
+    keypadGrantToken?: string;
   };
 
   const db = loadDatabase();
@@ -2864,10 +3440,39 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
     res.status(404).json({ error: 'Ingredient allocation not found.' });
     return;
   }
-  const lotEntry = alloc.lotsUsed.find((l) => l.lotId === body.lotId);
+  const lotEntry = findLotEntry(alloc, body);
   if (!lotEntry) {
     res.status(404).json({ error: 'Lot allocation entry not found.' });
     return;
+  }
+
+  if (body.entryMethod === 'manual') {
+    const grant = verifyKeypadGrantToken(body.keypadGrantToken, {
+      operatorId: req.authUser!.id,
+      batchId: batch.id,
+      materialId: alloc.materialId,
+      lotId: lotEntry.lotId,
+      firebaseUid: req.firebaseUid
+    });
+    if (!grant) {
+      res.status(403).json({
+        error: 'Manual partial weight entry requires a valid keypad unlock grant for this batch and component.'
+      });
+      return;
+    }
+  }
+
+  const scaleObj = body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
+  if (body.scaleId && !scaleObj) {
+    res.status(404).json({ error: 'Selected weighing scale not found.' });
+    return;
+  }
+  if (scaleObj) {
+    const scaleErr = checkScaleEligibility(scaleObj);
+    if (scaleErr) {
+      res.status(400).json({ error: scaleErr });
+      return;
+    }
   }
 
   const partialKg = roundKg(Number(body.partialKg));
@@ -2895,7 +3500,6 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
         .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0];
 
   if (!nextLot) {
-    // Allow splitting back onto a second weighment of same lot if no secondary lot exists
     nextLot = currentLot;
   }
   if (!nextLot || nextLot.qaStatus !== 'Released') {
@@ -2917,7 +3521,10 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
     nextLot.qtyReservedKg = roundKg(nextLot.qtyReservedKg + remainderKg);
   }
 
-  const op = body.operator?.trim() || batch.leadOperator;
+  const op = req.authUser!.name;
+  if (!lotEntry.entryId) {
+    lotEntry.entryId = makeId('le');
+  }
   lotEntry.allocatedKg = partialKg;
   lotEntry.actualWeighedKg = partialKg;
   lotEntry.verified = true;
@@ -2926,11 +3533,15 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
   lotEntry.scaleId = body.scaleId;
   lotEntry.partialWeighCount = (lotEntry.partialWeighCount ?? 0) + 1;
 
-  const existingSecond = alloc.lotsUsed.find((l) => l.lotId === nextLot.id && !l.verified);
+  const existingSecond = alloc.lotsUsed.find(
+    (l) => l.lotId === nextLot.id && !l.verified && l.entryId !== lotEntry.entryId
+  );
   if (existingSecond) {
+    if (!existingSecond.entryId) existingSecond.entryId = makeId('le');
     existingSecond.allocatedKg = roundKg(existingSecond.allocatedKg + remainderKg);
   } else {
     alloc.lotsUsed.push({
+      entryId: makeId('le'),
       lotId: nextLot.id,
       lotCode: nextLot.lotCode,
       coaNumber: nextLot.coaNumber,
@@ -2968,10 +3579,11 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
   const body = req.body as {
     materialId?: string;
     lotId?: string;
+    entryId?: string;
     actualWeighedKg?: number;
-    operator?: string;
     secondSigner?: string;
-    secondSignerRole?: UserGroupRole;
+    secondSignerUserId?: string;
+    secondSignerPassword?: string;
     scaleId?: string;
   };
 
@@ -2986,17 +3598,42 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     return;
   }
 
-  const op = body.operator?.trim() || batch.leadOperator;
-  const second = body.secondSigner?.trim();
-  if (!second || second.toLowerCase() === op.toLowerCase()) {
-    res.status(400).json({
-      error: 'Regulated Overdosage Recalculation requires a second signature from a different operator/supervisor.'
+  const scaleObj = body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
+  if (body.scaleId && !scaleObj) {
+    res.status(404).json({ error: 'Selected weighing scale not found.' });
+    return;
+  }
+  if (scaleObj) {
+    const scaleErr = checkScaleEligibility(scaleObj);
+    if (scaleErr) {
+      res.status(400).json({ error: scaleErr });
+      return;
+    }
+  }
+
+  const opUser = req.authUser!;
+  const op = opUser.name;
+  const secondCheck = verifySecondSignerPin(
+    db,
+    req,
+    body,
+    opUser,
+    true,
+    batch.batchNumber,
+    'Overdosage Recalculation Co-Sign'
+  );
+  if (!secondCheck.ok || !secondCheck.signer) {
+    res.status(!secondCheck.ok ? secondCheck.status : 400).json({
+      error: !secondCheck.ok
+        ? secondCheck.error
+        : 'Regulated Overdosage Recalculation requires a verified second signature.'
     });
     return;
   }
+  const secondSigner = secondCheck.signer;
 
   const targetAlloc = batch.allocations.find((a) => a.materialId === body.materialId);
-  const targetLotEntry = targetAlloc?.lotsUsed.find((l) => l.lotId === body.lotId);
+  const targetLotEntry = targetAlloc ? findLotEntry(targetAlloc, body) : undefined;
   if (!targetAlloc || !targetLotEntry) {
     res.status(404).json({ error: 'Overdosed ingredient lot entry not found.' });
     return;
@@ -3008,13 +3645,20 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     return;
   }
 
-  // Factor scales all unverified lots proportionally so formulation ratio remains exact
-  const factor = actualKg / targetLotEntry.allocatedKg;
+  // Factor scales based on the ingredient's total target mass (handles split-lot materials correctly)
+  const excessKg = roundKg(actualKg - targetLotEntry.allocatedKg);
+  const materialTargetKg = roundKg(
+    targetAlloc.lotsUsed.reduce((sum, l) => sum + l.allocatedKg, 0)
+  );
+  const factor = (materialTargetKg + excessKg) / materialTargetKg;
 
   // Verify stock availability for scaling up remaining lots before mutating
   for (const alloc of batch.allocations) {
     for (const l of alloc.lotsUsed) {
-      if (l.lotId === targetLotEntry.lotId && alloc.materialId === targetAlloc.materialId) {
+      const isTarget =
+        alloc.materialId === targetAlloc.materialId &&
+        (targetLotEntry.entryId ? l.entryId === targetLotEntry.entryId : l.lotId === targetLotEntry.lotId);
+      if (isTarget) {
         const extra = roundKg(actualKg - l.allocatedKg);
         const lotObj = db.lots.find((x) => x.id === l.lotId);
         const free = lotObj ? roundKg(lotObj.qtyAvailableKg - lotObj.qtyReservedKg) : 0;
@@ -3045,7 +3689,10 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     let allocSum = 0;
     for (const l of alloc.lotsUsed) {
       const lotObj = db.lots.find((x) => x.id === l.lotId);
-      if (alloc.materialId === targetAlloc.materialId && l.lotId === targetLotEntry.lotId) {
+      const isTarget =
+        alloc.materialId === targetAlloc.materialId &&
+        (targetLotEntry.entryId ? l.entryId === targetLotEntry.entryId : l.lotId === targetLotEntry.lotId);
+      if (isTarget) {
         const extra = roundKg(actualKg - l.allocatedKg);
         if (lotObj) lotObj.qtyReservedKg = roundKg(lotObj.qtyReservedKg + extra);
         l.allocatedKg = actualKg;
@@ -3072,8 +3719,8 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
   batch.overdosageRecalculated = true;
   batch.recalcFactor = Math.round(factor * 10000) / 10000;
   batch.secondSignature = {
-    signedBy: second,
-    role: body.secondSignerRole || 'Supervisor',
+    signedBy: secondSigner.name,
+    role: secondSigner.role,
     reason: `Overdosage recalculation (${((factor - 1) * 100).toFixed(2)}% scale-up from ${targetAlloc.materialName})`,
     signedAt: nowIso
   };
@@ -3084,7 +3731,7 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     phase: 'Ingredient Weighing',
     title: 'Overdosage Recipe Set-Point Recalculation',
     targetSpec: `Proportional ratio lock (${((factor - 1) * 100).toFixed(2)}% adjustment)`,
-    actualObservation: `Batch scaled ${prevBatchSize.toFixed(2)} kg -> ${batch.targetBatchSizeKg.toFixed(2)} kg (Co-signed by ${second})`,
+    actualObservation: `Batch scaled ${prevBatchSize.toFixed(2)} kg -> ${batch.targetBatchSizeKg.toFixed(2)} kg (Co-signed by ${secondSigner.name})`,
     status: 'Deviation',
     operator: op,
     recordedAt: nowIso
@@ -3094,7 +3741,7 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     batchNumber: batch.batchNumber,
     phase: 'Ingredient Weighing',
     action: `Overdosage Recalculation (${((factor - 1) * 100).toFixed(2)}%)`,
-    details: `${targetAlloc.materialName} weighed ${actualKg.toFixed(3)} kg. Unweighed recipe targets scaled ${prevBatchSize.toFixed(2)} -> ${batch.targetBatchSizeKg.toFixed(2)} kg. 2nd Sig: ${second}.`,
+    details: `${targetAlloc.materialName} weighed ${actualKg.toFixed(3)} kg. Unweighed recipe targets scaled ${prevBatchSize.toFixed(2)} -> ${batch.targetBatchSizeKg.toFixed(2)} kg. 2nd Sig: ${secondSigner.name}.`,
     operator: op,
     status: 'Deviation'
   });
@@ -3105,7 +3752,7 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     action: 'Overdosage Recipe Recalculated',
     details: `${targetAlloc.materialName} (${targetLotEntry.lotCode}) scaled batch ${prevBatchSize.toFixed(2)} -> ${batch.targetBatchSizeKg.toFixed(2)} kg (factor ${batch.recalcFactor}).`,
     operator: op,
-    secondSigner: second
+    secondSigner: secondSigner.name
   });
 
   saveDatabase(db);
@@ -3118,9 +3765,9 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
   const body = req.body as {
     mode?: 'resize' | 'check_adjust';
     newTargetBatchSizeKg?: number;
-    operator?: string;
     secondSigner?: string;
-    secondSignerRole?: UserGroupRole;
+    secondSignerUserId?: string;
+    secondSignerPassword?: string;
     checkReadingNote?: string;
     linearCorrection?: boolean;
   };
@@ -3142,9 +3789,25 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
     return;
   }
 
-  const op = body.operator?.trim() || batch.leadOperator;
+  const opUser = req.authUser!;
+  const op = opUser.name;
   const mode = body.mode || 'resize';
   const linearCorrection = body.linearCorrection ?? true;
+
+  const secondCheck = verifySecondSignerPin(
+    db,
+    req,
+    body,
+    opUser,
+    false,
+    batch.batchNumber,
+    'Batch Resize Co-Sign'
+  );
+  if (!secondCheck.ok) {
+    res.status(secondCheck.status).json({ error: secondCheck.error });
+    return;
+  }
+  const verifiedSecond = secondCheck.signer;
 
   const weighedSumKg = batch.allocations.reduce(
     (sum, a) =>
@@ -3227,11 +3890,10 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
     batch.checkAndAdjustNotes = body.checkReadingNote.trim();
   }
 
-  const second = body.secondSigner?.trim();
-  if (second && second.toLowerCase() !== op.toLowerCase()) {
+  if (verifiedSecond) {
     batch.secondSignature = {
-      signedBy: second,
-      role: body.secondSignerRole || 'Supervisor',
+      signedBy: verifiedSecond.name,
+      role: verifiedSecond.role,
       reason:
         mode === 'check_adjust'
           ? `Check & Adjust setpoint correction (${prevSize.toFixed(1)} -> ${batch.targetBatchSizeKg.toFixed(1)} kg)`
@@ -3275,7 +3937,7 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
     action: actionTitle,
     details: `${prevSize.toFixed(2)} kg -> ${batch.targetBatchSizeKg.toFixed(2)} kg (linear remaining ×${batch.recalcFactor})${noteSuffix}`,
     operator: op,
-    secondSigner: second && second.toLowerCase() !== op.toLowerCase() ? second : undefined
+    secondSigner: verifiedSecond?.name
   });
 
   saveDatabase(db);
@@ -3301,7 +3963,7 @@ app.patch('/api/batches/:id/pause', requirePerm('action:weigh'), (req, res) => {
       return;
     }
   }
-  const op = body.operator?.trim() || batch.leadOperator;
+  const op = req.authUser!.name;
   const nowIso = new Date().toISOString();
 
   batch.paused = nextPaused;
@@ -3356,7 +4018,7 @@ app.patch('/api/batches/:id/picking', requirePerm('action:weigh'), (req, res) =>
     batch.pickingItems = buildPickingItems(batch.allocations, db.lots, false);
   }
 
-  const op = body.operator?.trim() || batch.leadOperator;
+  const op = req.authUser!.name;
   const nowIso = new Date().toISOString();
 
   if (body.verifyAll) {
@@ -3430,7 +4092,7 @@ app.patch('/api/batches/:id/collation', requirePerm('action:weigh'), (req, res) 
   batch.collationVessel = vessel;
   batch.collationItems = buildCollationItems(batch, false);
 
-  const op = body.operator?.trim() || batch.leadOperator;
+  const op = req.authUser!.name;
   const nowIso = new Date().toISOString();
 
   if (body.verifyAll) {
@@ -3503,9 +4165,10 @@ app.patch('/api/batches/:id/second-signature', requirePerm('action:overdoseRecal
   const { id } = req.params;
   const body = req.body as {
     signedBy?: string;
-    role?: UserGroupRole;
+    secondSigner?: string;
+    secondSignerUserId?: string;
+    secondSignerPassword?: string;
     reason?: string;
-    primaryOperator?: string;
   };
   const db = loadDatabase();
   const batch = db.batches.find((b) => b.id === id);
@@ -3514,19 +4177,34 @@ app.patch('/api/batches/:id/second-signature', requirePerm('action:overdoseRecal
     return;
   }
 
-  const signer = body.signedBy?.trim();
-  const primary = body.primaryOperator?.trim() || batch.leadOperator;
-  if (!signer || signer.toLowerCase() === primary.toLowerCase()) {
-    res.status(400).json({
-      error: 'Second signature must be executed by a different qualified user than the primary operator.'
+  const primaryUser = req.authUser!;
+  const secondCheck = verifySecondSignerPin(
+    db,
+    req,
+    {
+      secondSigner: body.secondSigner ?? body.signedBy,
+      secondSignerUserId: body.secondSignerUserId,
+      secondSignerPassword: body.secondSignerPassword
+    },
+    primaryUser,
+    true,
+    batch.batchNumber,
+    'Regulated Second Signature'
+  );
+  if (!secondCheck.ok || !secondCheck.signer) {
+    res.status(!secondCheck.ok ? secondCheck.status : 400).json({
+      error: !secondCheck.ok
+        ? secondCheck.error
+        : 'Second signature must be executed by a different qualified user with a valid PIN.'
     });
     return;
   }
 
+  const verifiedSigner = secondCheck.signer;
   const nowIso = new Date().toISOString();
   batch.secondSignature = {
-    signedBy: signer,
-    role: body.role || 'QA Officer',
+    signedBy: verifiedSigner.name,
+    role: verifiedSigner.role,
     reason: body.reason?.trim() || 'Regulated Batch Co-Verification',
     signedAt: nowIso
   };
@@ -3536,8 +4214,8 @@ app.patch('/api/batches/:id/second-signature', requirePerm('action:overdoseRecal
     entityRef: batch.batchNumber,
     action: 'Regulated Second Signature Recorded',
     details: batch.secondSignature.reason,
-    operator: primary,
-    secondSigner: signer
+    operator: primaryUser.name,
+    secondSigner: verifiedSigner.name
   });
 
   saveDatabase(db);
@@ -3553,7 +4231,6 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
     criticalLimit?: string;
     actualReading?: string;
     passed?: boolean;
-    checkedBy?: string;
     preOpSanitationPassed?: boolean;
     allergenCleanVerified?: boolean;
   };
@@ -3580,7 +4257,7 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
       criticalLimit: body.criticalLimit || '',
       actualReading: body.actualReading.trim(),
       passed: Boolean(body.passed),
-      checkedBy: body.checkedBy?.trim() || batch.leadOperator,
+      checkedBy: req.authUser!.name,
       checkedAt: new Date().toISOString()
     };
     if (existingIdx >= 0) {
@@ -3605,17 +4282,34 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
 
 // Complete batch execution: deduct inventory, release reservations, log StockMovements, move to QA Review
 // Optionally fulfill the linked Job Order when all its active batches are finished
-app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) => {
+app.post('/api/batches/:id/complete', requirePerm('action:weigh'), async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     actualYieldKg?: number;
-    operator?: string;
     fulfillJobOrder?: boolean;
     notes?: string;
     authUserId?: string;
     authPassword?: string;
-    requireAuthPassword?: boolean;
   };
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'batches', [id]);
+    const preDb = loadDatabase();
+    const preBatch = preDb.batches.find((b) => b.id === id);
+    if (preBatch) {
+      const lotIds = preBatch.allocations.flatMap((a) => a.lotsUsed.map((l) => l.lotId));
+      if (lotIds.length > 0) {
+        await ensureDocsLoaded(firebaseToken, 'lots', lotIds);
+      }
+      if (preBatch.jobOrderId) {
+        await ensureDocsLoaded(firebaseToken, 'jobOrders', [preBatch.jobOrderId]);
+        if (body.fulfillJobOrder) {
+          await ensureBatchesForJobOrderLoaded(firebaseToken, preBatch.jobOrderId);
+        }
+      }
+    }
+  }
 
   const db = loadDatabase();
   const batch = db.batches.find((b) => b.id === id);
@@ -3665,18 +4359,16 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
   }
 
   // Verify password/PIN authorization strictly before deducting inventory or mutating state
-  const authCheck = verifyFinishJobOrderAuth(db, req.authUser, body);
+  const authCheck = verifyFinishJobOrderAuth(db, req, req.authUser, body, batch.batchNumber);
   if (!authCheck.ok) {
     res.status(authCheck.status).json({ error: authCheck.error });
     return;
   }
-  const authNote = authCheck.authorizer
-    ? ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`
-    : '';
+  const authNote = ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`;
 
   const recipe = db.recipes.find((r) => r.id === batch.recipeId);
   const shelfLifeDays = recipe?.shelfLifeDays ?? 180;
-  const op = body.operator?.trim() || req.authUser?.name || batch.leadOperator;
+  const op = req.authUser!.name;
   const nowIso = new Date().toISOString();
 
   // Deduct actual weighed quantities from lots and clear reservations
@@ -3794,15 +4486,26 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
 });
 
 // QA Release or Reject a completed batch
-app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), (req, res) => {
+app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     decision?: 'Released' | 'Rejected';
-    qaReleaseBy?: string;
     qaReleaseNotes?: string;
     secondSigner?: string;
-    secondSignerRole?: UserGroupRole;
+    secondSignerUserId?: string;
+    secondSignerPassword?: string;
   };
+
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'batches', [id]);
+    const preDb = loadDatabase();
+    const preBatch = preDb.batches.find((b) => b.id === id);
+    if (preBatch?.jobOrderId) {
+      await ensureDocsLoaded(firebaseToken, 'jobOrders', [preBatch.jobOrderId]);
+      await ensureBatchesForJobOrderLoaded(firebaseToken, preBatch.jobOrderId);
+    }
+  }
 
   const db = loadDatabase();
   const batch = db.batches.find((b) => b.id === id);
@@ -3816,19 +4519,34 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), (
   }
 
   const decision = body.decision === 'Rejected' ? 'Rejected' : 'Released';
-  const qaOfficer = body.qaReleaseBy?.trim() || 'QA Director';
+  const qaUser = req.authUser!;
+  const qaOfficer = qaUser.name;
   const notes = body.qaReleaseNotes?.trim() || 'Batch specifications verified.';
   const nowIso = new Date().toISOString();
+
+  const secondCheck = verifySecondSignerPin(
+    db,
+    req,
+    body,
+    qaUser,
+    false,
+    batch.batchNumber,
+    `QA ${decision} Co-Sign`
+  );
+  if (!secondCheck.ok) {
+    res.status(secondCheck.status).json({ error: secondCheck.error });
+    return;
+  }
 
   batch.status = decision;
   batch.qaReleaseBy = qaOfficer;
   batch.qaReleaseAt = nowIso;
   batch.qaReleaseNotes = notes;
 
-  if (body.secondSigner?.trim() && body.secondSigner.trim().toLowerCase() !== qaOfficer.toLowerCase()) {
+  if (secondCheck.signer) {
     batch.secondSignature = {
-      signedBy: body.secondSigner.trim(),
-      role: body.secondSignerRole || 'Supervisor',
+      signedBy: secondCheck.signer.name,
+      role: secondCheck.signer.role,
       reason: `QA ${decision} co-verification`,
       signedAt: nowIso
     };
@@ -3864,10 +4582,16 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), (
       const batchedMass = joBatches.reduce((s, b) => s + b.targetBatchSizeKg, 0);
       const allReleased = joBatches.length > 0 && joBatches.every((b) => b.status === 'Released');
       if (decision === 'Rejected') {
-        jo.status = 'QA Hold';
+        if (jo.status === 'On Hold') {
+          jo.previousStatus = 'QA Hold';
+        } else {
+          jo.status = 'QA Hold';
+        }
       } else if (allReleased && batchedMass >= jo.targetTotalQtyKg - 0.01) {
-        jo.status = 'Completed';
-        jo.completedAt = nowIso;
+        if (jo.status !== 'On Hold') {
+          jo.status = 'Completed';
+          jo.completedAt = nowIso;
+        }
       }
     }
   }
@@ -3886,8 +4610,21 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), (
 });
 
 // Cancel an active/planned batch and release reserved stock
-app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), (req, res) => {
+app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), async (req, res) => {
   const { id } = req.params;
+  const firebaseToken = getFirebaseToken(req);
+  if (firebaseToken) {
+    await ensureDocsLoaded(firebaseToken, 'batches', [id]);
+    const preDb = loadDatabase();
+    const preBatch = preDb.batches.find((b) => b.id === id);
+    if (preBatch) {
+      const lotIds = preBatch.allocations.flatMap((a) => a.lotsUsed.map((l) => l.lotId));
+      if (lotIds.length > 0) {
+        await ensureDocsLoaded(firebaseToken, 'lots', lotIds);
+      }
+    }
+  }
+
   const db = loadDatabase();
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
@@ -3914,7 +4651,7 @@ app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), (req, res
     phase: 'Job Dispatch',
     action: 'Batch Cancelled & Reservations Released',
     details: `Cancelled ${batch.batchNumber}; reserved raw lot quantities returned to available pool.`,
-    operator: batch.leadOperator,
+    operator: req.authUser!.name,
     status: 'Deviation'
   });
 
@@ -4000,27 +4737,36 @@ app.post('/api/scales/:id/calibrate', requirePerm('action:calibrateScale'), (req
   );
   const passed = computedChecks.every((c) => c.passed);
   const nowIso = new Date().toISOString();
-  const todayIso = nowIso.slice(0, 10);
+  const todayIso = localTodayIso();
 
   let certExpiryDate = addDaysIso(todayIso, 180);
   if (body.certificateExpiryDate !== undefined && String(body.certificateExpiryDate).trim() !== '') {
     const rawDate = String(body.certificateExpiryDate).trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-      res.status(400).json({ error: 'Certification expiry date must be in YYYY-MM-DD format.' });
+    if (!isValidIsoDate(rawDate)) {
+      res.status(400).json({ error: 'Certification expiry date must be a valid calendar date in YYYY-MM-DD format.' });
       return;
     }
     certExpiryDate = rawDate;
   }
 
-  const op = body.operator?.trim() || 'QA Technician';
+  const op = req.authUser!.name;
   const standard = body.standard || scale.routineTestPlan?.standard || 'GWP™';
   const testType = body.testType || scale.routineTestPlan?.testType || 'Sensitivity & Repeatability';
   const freqHours = Math.max(
     1,
     Number(body.frequencyHours) || scale.routineTestPlan?.frequencyHours || 24
   );
-  const defaultCertNum = `ACC-${nowIso.slice(2, 10).replace(/-/g, '')}-${String(db.calibrationLogs.length + 1).padStart(2, '0')}`;
+  const calSeq = String(
+    nextSeq(
+      db,
+      'calSeq',
+      db.calibrationLogs.map((c) => c.certificateNumber || ''),
+      /(\d+)$/
+    )
+  ).padStart(2, '0');
+  const defaultCertNum = `ACC-${todayIso.slice(2).replace(/-/g, '')}-${calSeq}`;
   const certNum = body.certificateNumber?.trim() || defaultCertNum;
+  const nextDueIso = new Date(Date.now() + freqHours * 3600 * 1000).toISOString();
 
   const record: ScaleCalibrationRecord = {
     id: makeId('cal'),
@@ -4049,7 +4795,7 @@ app.post('/api/scales/:id/calibrate', requirePerm('action:calibrateScale'), (req
   db.calibrationLogs.unshift(record);
   scale.calibrationStatus = passed ? 'Calibrated' : 'Out of Tolerance';
   scale.lastCalibratedAt = nowIso;
-  scale.nextCalibrationDue = addDaysIso(todayIso, Math.max(1, Math.round(freqHours / 24)));
+  scale.nextCalibrationDue = nextDueIso;
   scale.certificateNumber = certNum;
   scale.certificateExpiryDate = certExpiryDate;
   scale.routineTestPlan = {
@@ -4057,7 +4803,7 @@ app.post('/api/scales/:id/calibrate', requirePerm('action:calibrateScale'), (req
     testType,
     frequencyHours: freqHours,
     lastRoutineTestAt: nowIso,
-    nextRoutineTestDue: new Date(Date.now() + freqHours * 3600 * 1000).toISOString()
+    nextRoutineTestDue: nextDueIso
   };
 
   const weightSummary = computedChecks
@@ -4395,11 +5141,10 @@ app.post('/api/scales/:id/command', requirePerm('action:weigh'), async (req, res
 });
 
 // Import master materials, inventory lots, or production job orders (CSV / ERP/MES interface)
-app.post('/api/import', (req, res) => {
+app.post('/api/import', requireAuth, async (req, res) => {
   const body = req.body as {
     kind?: 'materials' | 'lots' | 'jobOrders';
     records?: Record<string, unknown>[];
-    operator?: string;
   };
 
   if (!body.kind || !Array.isArray(body.records) || body.records.length === 0) {
@@ -4421,7 +5166,8 @@ app.post('/api/import', (req, res) => {
   }
 
   const db = loadDatabase();
-  const op = req.authUser?.name || body.operator?.trim() || 'Data Import';
+  const firebaseToken = getFirebaseToken(req);
+  const op = req.authUser!.name;
   let importedCount = 0;
   let skippedCount = 0;
   const errors: string[] = [];
@@ -4505,7 +5251,7 @@ app.post('/api/import', (req, res) => {
     }
   } else if (body.kind === 'lots') {
     const canDirectRelease = hasPermission(req.authUser, 'action:lotQa');
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = localTodayIso();
 
     for (const row of body.records) {
       const lotCode = String(row.lotCode || '').trim().toUpperCase();
@@ -4520,7 +5266,12 @@ app.post('/api/import', (req, res) => {
         errors.push(`Skipped lot ${lotCode || '(blank)'}: unknown SKU ${rawSku || rawMatId || '(none)'}.`);
         continue;
       }
-      if (db.lots.some((l) => l.lotCode.toUpperCase() === lotCode)) {
+      let duplicateLot = db.lots.some((l) => l.lotCode.toUpperCase() === lotCode);
+      if (!duplicateLot && firebaseToken) {
+        const cloudMatch = await findLotByCodeInFirestore(firebaseToken, lotCode);
+        duplicateLot = Boolean(cloudMatch);
+      }
+      if (duplicateLot) {
         skippedCount += 1;
         errors.push(`Skipped duplicate lot ${lotCode}.`);
         continue;
@@ -4528,11 +5279,29 @@ app.post('/api/import', (req, res) => {
 
       const qtyKg = roundKg(Number(row.qtyInitialKg));
       const expiryDate = String(row.expiryDate || '').trim();
-      if (!Number.isFinite(qtyKg) || qtyKg <= 0 || !expiryDate) {
+      if (!Number.isFinite(qtyKg) || qtyKg <= 0 || !isValidIsoDate(expiryDate)) {
         skippedCount += 1;
-        errors.push(`Skipped lot ${lotCode}: valid quantity and expiry date required.`);
+        errors.push(`Skipped lot ${lotCode}: valid quantity and expiry date (YYYY-MM-DD) required.`);
         continue;
       }
+
+      const rawReceived = String(row.receivedDate || '').trim();
+      const receivedDate = rawReceived ? rawReceived : todayIso;
+      if (!isValidIsoDate(receivedDate)) {
+        skippedCount += 1;
+        errors.push(`Skipped lot ${lotCode}: invalid received date "${rawReceived}".`);
+        continue;
+      }
+
+      const rawCostProvided =
+        row.unitCostPerKg !== undefined &&
+        row.unitCostPerKg !== null &&
+        String(row.unitCostPerKg).trim() !== '';
+      const parsedCost = rawCostProvided ? Number(row.unitCostPerKg) : NaN;
+      const unitCostPerKg =
+        rawCostProvided && Number.isFinite(parsedCost) && parsedCost >= 0
+          ? parsedCost
+          : material.defaultUnitCostPerKg ?? 0;
 
       const requestedQa = String(row.qaStatus || 'Quarantine').trim();
       const qaStatus: QaStatus =
@@ -4548,12 +5317,12 @@ app.post('/api/import', (req, res) => {
         materialId: material.id,
         supplierName: '',
         coaNumber: String(row.coaNumber || '').trim().toUpperCase() || 'N/A',
-        receivedDate: String(row.receivedDate || '').trim() || todayIso,
+        receivedDate,
         expiryDate,
         qtyInitialKg: qtyKg,
         qtyAvailableKg: qtyKg,
         qtyReservedKg: 0,
-        unitCostPerKg: 0,
+        unitCostPerKg,
         qaStatus,
         qaVerifiedBy: qaStatus === 'Released' ? op : undefined,
         qaNotes: row.qaNotes ? String(row.qaNotes).trim() : undefined,
@@ -4576,21 +5345,39 @@ app.post('/api/import', (req, res) => {
       importedCount += 1;
     }
   } else if (body.kind === 'jobOrders') {
+    const todayIso = localTodayIso();
     for (const row of body.records) {
       const recipeCode = String(row.recipeCode || '').trim().toUpperCase();
-      const recipe = db.recipes.find((r) => r.code.toUpperCase() === recipeCode) || db.recipes[0];
+      const recipe = db.recipes.find((r) => r.code.toUpperCase() === recipeCode);
       if (!recipe) {
         skippedCount += 1;
+        errors.push(`Skipped job order row: unknown recipe code "${recipeCode || '(blank)'}".`);
+        continue;
+      }
+      if (recipe.status !== 'Approved') {
+        skippedCount += 1;
+        errors.push(`Skipped job order row: recipe ${recipe.code} is ${recipe.status} (must be Approved).`);
         continue;
       }
       const targetTotalQtyKg = roundKg(Number(row.targetTotalQtyKg) || recipe.standardBatchSizeKg);
       if (!Number.isFinite(targetTotalQtyKg) || targetTotalQtyKg <= 0) {
         skippedCount += 1;
+        errors.push(`Skipped job order row for ${recipe.code}: quantity must be > 0 kg.`);
         continue;
       }
 
-      const scheduledDate = String(row.scheduledDate || new Date().toISOString().slice(0, 10));
-      const seq = String(db.jobOrders.length + 1).padStart(2, '0');
+      const rawScheduled = String(row.scheduledDate || '').trim();
+      const scheduledDate = rawScheduled && isValidIsoDate(rawScheduled) ? rawScheduled : todayIso;
+      const rawDue = String(row.dueDate || '').trim();
+      const dueDate = rawDue && isValidIsoDate(rawDue) ? rawDue : addDaysIso(scheduledDate, 2);
+      const seq = String(
+        nextSeq(
+          db,
+          'jobOrderSeq',
+          db.jobOrders.map((j) => j.jobNumber),
+          /(\d+)$/
+        )
+      ).padStart(2, '0');
       const dateStamp = scheduledDate.replace(/-/g, '').slice(2);
       const batchSizeLimitKg = roundKg(Number(row.batchSizeLimitKg) || recipe.standardBatchSizeKg);
 
@@ -4607,7 +5394,7 @@ app.post('/api/import', (req, res) => {
         targetTotalQtyKg,
         batchSizeLimitKg,
         scheduledDate,
-        dueDate: String(row.dueDate || addDaysIso(scheduledDate, 2)),
+        dueDate,
         productionLine: String(row.productionLine || 'Station 01 - Micro & Bench Scales'),
         supervisor: op,
         notes: 'Imported via CSV / ERP data interface.',
@@ -4653,9 +5440,20 @@ function escapeXml(val: unknown): string {
 }
 
 // Export consumption, jobs & audit data in ProRecipe XT XML format
-app.get('/api/export/xml', requirePerm('action:complianceExport'), (_req, res) => {
+app.get('/api/export/xml', requirePerm('action:complianceExport'), async (req, res) => {
+  const firebaseToken = getFirebaseToken(req);
   const db = loadDatabase();
-  const batchesXml = db.batches
+  const batches = firebaseToken
+    ? await fetchAllCollectionDocs<BatchRun>(firebaseToken, 'batches')
+    : db.batches;
+  const lots = firebaseToken
+    ? await fetchAllCollectionDocs<InventoryLot>(firebaseToken, 'lots')
+    : db.lots;
+  const jobOrders = firebaseToken
+    ? await fetchAllCollectionDocs<JobOrder>(firebaseToken, 'jobOrders')
+    : db.jobOrders;
+
+  const batchesXml = batches
     .map((b) => {
       const lotsXml = b.allocations
         .flatMap((a) =>
@@ -4669,10 +5467,10 @@ app.get('/api/export/xml', requirePerm('action:complianceExport'), (_req, res) =
     })
     .join('\n');
 
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<BatchLedgerExport generatedAt="${escapeXml(new Date().toISOString())}" standard="21CFR117-GAMP5">\n  <Summary materials="${db.materials.length}" lots="${db.lots.length}" recipes="${db.recipes.length}" jobOrders="${db.jobOrders.length}" batches="${db.batches.length}" />\n  <ProductionBatches>\n${batchesXml}\n  </ProductionBatches>\n</BatchLedgerExport>\n`;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<BatchLedgerExport generatedAt="${escapeXml(new Date().toISOString())}" standard="21CFR117-GAMP5">\n  <Summary materials="${db.materials.length}" lots="${lots.length}" recipes="${db.recipes.length}" jobOrders="${jobOrders.length}" batches="${batches.length}" />\n  <ProductionBatches>\n${batchesXml}\n  </ProductionBatches>\n</BatchLedgerExport>\n`;
 
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="batchledger-export-${new Date().toISOString().slice(0, 10)}.xml"`);
+  res.setHeader('Content-Disposition', `attachment; filename="batchledger-export-${localTodayIso()}.xml"`);
   res.send(xml);
 });
 

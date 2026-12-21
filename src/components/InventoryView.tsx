@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Edit3, Plus, ShieldCheck, Upload } from 'lucide-react';
+import { Download, Edit3, Plus, Search, ShieldCheck, Upload, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   Allergen,
@@ -27,7 +27,7 @@ import {
   getMaterialStockSummary,
   kgToDisplay
 } from '../utils/calculations';
-import { parseLotsCsv, parseMaterialsCsv } from '../utils/csvImport';
+import { type CsvDateFormat, parseLotsCsv, parseMaterialsCsv } from '../utils/csvImport';
 import { hasPermission } from '../utils/permissions';
 import { GhsDiamondIcon } from './LabelPrintModal';
 import { StatusLabel } from './StatusLabel';
@@ -168,6 +168,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   );
   const [csvFileName, setCsvFileName] = useState('');
   const [csvText, setCsvText] = useState('');
+  const [csvDateFormat, setCsvDateFormat] = useState<CsvDateFormat>('DMY');
   const [csvImporting, setCsvImporting] = useState(false);
   const [csvError, setCsvError] = useState<string | null>(null);
   const [csvSuccess, setCsvSuccess] = useState<string | null>(null);
@@ -476,9 +477,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const parsedCsvPreview = useMemo(() => {
     if (!csvText.trim()) return { records: [], errors: [], totalRows: 0 };
     return csvKind === 'lots'
-      ? parseLotsCsv(csvText, weightUnit)
+      ? parseLotsCsv(csvText, weightUnit, csvDateFormat)
       : parseMaterialsCsv(csvText, weightUnit);
-  }, [csvText, csvKind, weightUnit]);
+  }, [csvText, csvKind, weightUnit, csvDateFormat]);
 
   const openCsvImportModal = () => {
     const defaultKind: 'lots' | 'materials' =
@@ -539,7 +540,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
       downloadCsv(
         `batchledger-materials-template-${weightUnit}.csv`,
         [
-          'SKU',
+          'Material Code',
           'Material Name',
           'Category',
           'Packing Unit',
@@ -609,7 +610,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
       downloadCsv(
         `batchledger-materials-${new Date().toISOString().slice(0, 10)}.csv`,
         [
-          'SKU',
+          'Material Code',
           'Material Name',
           'Category',
           'Packing Unit',
@@ -701,18 +702,22 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
 
           {subTab === 'lots' && (
             <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit shrink-0">
-              {(['All', 'Released', 'Quarantine', 'Hold'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
-                    statusFilter === st ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
+              {(['All', 'Released', 'Quarantine', 'Hold'] as const).map((st) => {
+                const count =
+                  st === 'All' ? allLots.length : allLots.filter((l) => l.qaStatus === st).length;
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      statusFilter === st ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    {st} ({count})
+                  </button>
+                );
+              })}
             </div>
           )}
           {subTab === 'ledger' && (
@@ -737,13 +742,26 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
 
         <div className="flex flex-wrap items-center gap-2.5">
           {subTab !== 'ledger' && (
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search lot, COA, material, zone..."
-              className="touch-key w-56 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
-            />
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search lot, COA, material, zone..."
+                className="touch-key w-60 pl-8 pr-8 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear inventory search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -882,8 +900,20 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               })}
               {filteredLots.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600">
-                    No inventory lots match your current filter.
+                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600 space-y-2">
+                    <div>No inventory lots match your current filter.</div>
+                    {(statusFilter !== 'All' || search.trim() !== '') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStatusFilter('All');
+                          setSearch('');
+                        }}
+                        className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
+                      >
+                        Reset Filters
+                      </button>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1024,8 +1054,17 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               })}
               {filteredMaterials.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600">
-                    No raw materials match your current filter.
+                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600 space-y-2">
+                    <div>No raw materials match your current filter.</div>
+                    {search.trim() !== '' && (
+                      <button
+                        type="button"
+                        onClick={() => setSearch('')}
+                        className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
+                      >
+                        Clear Search
+                      </button>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1960,14 +1999,29 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadCsvTemplate}
-                  className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Sample CSV</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {csvKind === 'lots' && (
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+                      <span className="font-medium">Slash Date:</span>
+                      <select
+                        value={csvDateFormat}
+                        onChange={(e) => setCsvDateFormat(e.target.value as CsvDateFormat)}
+                        className="touch-key px-2 py-1.5 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                      >
+                        <option value="DMY">D/M/YYYY</option>
+                        <option value="MDY">M/D/YYYY</option>
+                      </select>
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDownloadCsvTemplate}
+                    className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Sample CSV</span>
+                  </button>
+                </div>
               </div>
 
               {csvSuccess && (
@@ -1998,8 +2052,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 />
                 <p className="text-[11px] text-slate-500">
                   {csvKind === 'lots'
-                    ? `Required columns: Lot Code, Material Code (SKU), Quantity (${weightUnit}), Expiry Date (YYYY-MM-DD). Optional: COA Reference, QA Status, Storage Zone.`
-                    : `Required columns: SKU, Material Name. Optional: Category, Packing Unit, Packing Size (${weightUnit}), Storage Requirement, Default Tolerance (%), Active Content (%), Reorder Point (${weightUnit}), Allergens, GHS Hazard.`}
+                    ? `Required columns: Lot Code, Material Code, Quantity (${weightUnit}), Expiry Date (YYYY-MM-DD or ${csvDateFormat === 'DMY' ? 'D/M/YYYY' : 'M/D/YYYY'}). Optional: COA Reference, QA Status, Storage Zone.`
+                    : `Required columns: Material Code, Material Name. Optional: Category, Packing Unit, Packing Size (${weightUnit}), Storage Requirement, Default Tolerance (%), Active Content (%), Reorder Point (${weightUnit}), Allergens, GHS Hazard.`}
                 </p>
               </div>
 
@@ -2018,7 +2072,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   placeholder={
                     csvKind === 'lots'
                       ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
-                      : `SKU,Material Name,Category,Packing Unit,Packing Size (${weightUnit}),Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Refined Cane Sugar,Sweeteners,Bag,50,Dry (<55% RH),0.50,100,100`
+                      : `Material Code,Material Name,Category,Packing Unit,Packing Size (${weightUnit}),Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Refined Cane Sugar,Sweeteners,Bag,50,Dry (<55% RH),0.50,100,100`
                   }
                   className="w-full p-3 font-mono text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
                 />
@@ -2052,7 +2106,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                             {csvKind === 'lots' ? (
                               <>
                                 <th className="py-1.5 px-2.5">Lot Code</th>
-                                <th className="py-1.5 px-2.5">SKU</th>
+                                <th className="py-1.5 px-2.5">Material Code</th>
                                 <th className="py-1.5 px-2.5">COA</th>
                                 <th className="py-1.5 px-2.5 text-right">Qty ({weightUnit})</th>
                                 <th className="py-1.5 px-2.5">Expiry</th>
@@ -2060,7 +2114,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                               </>
                             ) : (
                               <>
-                                <th className="py-1.5 px-2.5">SKU</th>
+                                <th className="py-1.5 px-2.5">Material Code</th>
                                 <th className="py-1.5 px-2.5">Name</th>
                                 <th className="py-1.5 px-2.5">Packing</th>
                                 <th className="py-1.5 px-2.5">Category</th>

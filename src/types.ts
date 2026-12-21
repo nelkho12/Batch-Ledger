@@ -99,6 +99,7 @@ export interface WorkstationUser {
   functionAccess?: PermissionKey[];
   pinHash?: string;
   hasPin?: boolean;
+  tokenVersion?: number;
 }
 
 export type ScaleTransportMode =
@@ -435,11 +436,13 @@ export interface Recipe {
   approvedBy: string;
   submittedForQaAt?: string;
   submittedForQaBy?: string;
+  submittedForQaById?: string;
   approvalHistory?: RecipeApprovalHistoryEntry[];
   versionHistory?: RecipeRevisionSnapshot[];
 }
 
 export interface LotAllocationEntry {
+  entryId?: string;
   lotId: string;
   lotCode: string;
   coaNumber: string;
@@ -640,6 +643,11 @@ export interface SystemSettings {
   weightUnit: WeightDisplayUnit;
   touchscreenSettings?: TouchscreenUiSettings;
   jobHoldAccessBackfilled?: boolean;
+  counters?: {
+    batchSeq?: number;
+    jobOrderSeq?: number;
+    calSeq?: number;
+  };
   updatedBy?: string;
   updatedAt?: string;
 }

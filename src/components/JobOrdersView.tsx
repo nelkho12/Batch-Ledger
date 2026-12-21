@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Download, PauseCircle, Play, PlayCircle, Plus, Printer, X } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Download, Eye, EyeOff, Lock, PauseCircle, Play, PlayCircle, Plus, Printer, Search, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   JobOrder,
@@ -43,6 +43,7 @@ export function JobOrdersView({
     initialSelectedId ?? db.jobOrders[0]?.id ?? ''
   );
   const [statusFilter, setStatusFilter] = useState<'All' | JobOrderStatus>('All');
+  const [joSearch, setJoSearch] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -67,9 +68,14 @@ export function JobOrdersView({
   const [joBatchLimit, setJoBatchLimit] = useState(() =>
     String(kgToDisplay(firstApprovedRecipe?.standardBatchSizeKg ?? 250, weightUnit))
   );
-  const [joScheduledDate, setJoScheduledDate] = useState(new Date().toISOString().slice(0, 10));
-  const [joDueDate, setJoDueDate] = useState('2026-12-20');
-  const [joValidUntil, setJoValidUntil] = useState('2026-12-31');
+  const offsetLocalDate = (daysAhead: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() + daysAhead);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const [joScheduledDate, setJoScheduledDate] = useState(() => offsetLocalDate(0));
+  const [joDueDate, setJoDueDate] = useState(() => offsetLocalDate(7));
+  const [joValidUntil, setJoValidUntil] = useState(() => offsetLocalDate(30));
   const [joAutoCancelExpired, setJoAutoCancelExpired] = useState(true);
   const [joLine, setJoLine] = useState('Station 01 - Micro & Bench Scales');
   const [joSupervisor, setJoSupervisor] = useState('R. Chen');
@@ -87,6 +93,12 @@ export function JobOrdersView({
   const [showHoldModal, setShowHoldModal] = useState(false);
   const [holdReason, setHoldReason] = useState('');
   const [holdError, setHoldError] = useState<string | null>(null);
+
+  const [showFulfillModal, setShowFulfillModal] = useState(false);
+  const [fulfillAuthUserId, setFulfillAuthUserId] = useState('');
+  const [fulfillAuthPassword, setFulfillAuthPassword] = useState('');
+  const [fulfillShowPassword, setFulfillShowPassword] = useState(false);
+  const [fulfillError, setFulfillError] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialSelectedId) {
@@ -109,9 +121,20 @@ export function JobOrdersView({
   }, [db.jobOrders, extraJobOrders]);
 
   const filteredJobOrders = useMemo(() => {
-    if (statusFilter === 'All') return allJobOrders;
-    return allJobOrders.filter((jo) => jo.status === statusFilter);
-  }, [allJobOrders, statusFilter]);
+    const q = joSearch.trim().toLowerCase();
+    return allJobOrders
+      .filter((jo) => (statusFilter === 'All' ? true : jo.status === statusFilter))
+      .filter((jo) => {
+        if (!q) return true;
+        return (
+          jo.jobNumber.toLowerCase().includes(q) ||
+          jo.recipeName.toLowerCase().includes(q) ||
+          jo.recipeCode.toLowerCase().includes(q) ||
+          jo.customerOrOrderRef.toLowerCase().includes(q) ||
+          jo.productionLine.toLowerCase().includes(q)
+        );
+      });
+  }, [allJobOrders, statusFilter, joSearch]);
 
   const selectedJo =
     allJobOrders.find((jo) => jo.id === selectedId) ?? filteredJobOrders[0] ?? allJobOrders[0];
@@ -324,21 +347,51 @@ export function JobOrdersView({
     }
   };
 
-  const handleCompleteJobOrder = async () => {
+  const authorizedFulfillUsers = useMemo(
+    () =>
+      db.users.filter(
+        (u) => hasPermission(u, 'action:weigh') || hasPermission(u, 'action:jobDispatch')
+      ),
+    [db.users]
+  );
+
+  const openFulfillModal = () => {
+    const preferred =
+      authorizedFulfillUsers.find((u) => u.id === activeUser.id && u.hasPin) ??
+      authorizedFulfillUsers.find((u) => u.hasPin) ??
+      authorizedFulfillUsers[0];
+    setFulfillAuthUserId(preferred?.id ?? activeUser.id);
+    setFulfillAuthPassword('');
+    setFulfillShowPassword(false);
+    setFulfillError(null);
+    setShowFulfillModal(true);
+  };
+
+  const handleCompleteJobOrder = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!selectedJo) return;
+    if (!fulfillAuthPassword.trim()) {
+      setFulfillError('Enter your password or terminal PIN to sign off and fulfill this job order.');
+      return;
+    }
+    setFulfillError(null);
     setActionError(null);
     setSaving(true);
     try {
       const result = await api.fulfillJobOrder(selectedJo.id, {
         operator: activeUser.name,
-        notes: 'Production job order fulfilled and finished after batch weighing verification.'
+        notes: 'Production job order fulfilled and finished after batch weighing verification.',
+        authUserId: fulfillAuthUserId,
+        authPassword: fulfillAuthPassword.trim()
       });
+      setShowFulfillModal(false);
+      setFulfillAuthPassword('');
       await onRefresh();
       if (result.nextJobOrderId) {
         setSelectedId(result.nextJobOrderId);
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to fulfill job order.');
+      setFulfillError(err instanceof Error ? err.message : 'Failed to fulfill job order.');
     } finally {
       setSaving(false);
     }
@@ -436,21 +489,51 @@ export function JobOrdersView({
             )}
           </div>
 
-          <div className="p-2.5 border-b border-slate-200 flex flex-wrap gap-1.5 bg-slate-50">
-            {(['All', 'Open', 'In Production', 'On Hold', 'Completed'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStatusFilter(st)}
-                className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                  statusFilter === st
-                    ? 'bg-[#0047B3] text-white'
-                    : 'text-slate-700 bg-white border border-slate-300 hover:bg-slate-100'
-                }`}
-              >
-                {st}
-              </button>
-            ))}
+          <div className="p-2.5 border-b border-slate-200 bg-slate-50 space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={joSearch}
+                onChange={(e) => setJoSearch(e.target.value)}
+                placeholder="Search job #, recipe, PO, line..."
+                className="touch-key w-full pl-8 pr-8 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+              />
+              {joSearch && (
+                <button
+                  type="button"
+                  onClick={() => setJoSearch('')}
+                  aria-label="Clear job order search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(['All', 'Open', 'In Production', 'On Hold', 'Completed'] as const).map((st) => {
+                const count =
+                  st === 'All'
+                    ? allJobOrders.length
+                    : allJobOrders.filter((jo) => jo.status === st).length;
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`touch-key px-2.5 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap tabular-nums ${
+                      statusFilter === st
+                        ? 'bg-[#0047B3] text-white'
+                        : st === 'On Hold' && count > 0
+                        ? 'text-red-800 bg-red-50 border border-red-300 hover:bg-red-100'
+                        : 'text-slate-700 bg-white border border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {st} ({count})
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <ul className="divide-y divide-slate-200 max-h-[680px] overflow-y-auto">
@@ -496,8 +579,20 @@ export function JobOrdersView({
               );
             })}
             {filteredJobOrders.length === 0 && (
-              <li className="p-8 text-center text-xs text-slate-500">
-                No job orders match this filter.
+              <li className="p-8 text-center text-xs text-slate-500 space-y-2">
+                <div>No job orders match your current filter.</div>
+                {(statusFilter !== 'All' || joSearch.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter('All');
+                      setJoSearch('');
+                    }}
+                    className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
+                  >
+                    Clear Filters
+                  </button>
+                )}
               </li>
             )}
           </ul>
@@ -718,7 +813,7 @@ export function JobOrdersView({
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={() => void handleCompleteJobOrder()}
+                      onClick={openFulfillModal}
                       className="no-print touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded whitespace-nowrap disabled:opacity-50"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1331,6 +1426,109 @@ export function JobOrdersView({
                 >
                   <PauseCircle className="w-3.5 h-3.5" />
                   <span>{saving ? 'Placing on Hold...' : 'Confirm Hold'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Fulfill Job Order PIN Sign-Off Modal */}
+      {showFulfillModal && selectedJo && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fulfill-jo-title"
+        >
+          <div className="bg-white border border-slate-300 rounded-lg max-w-md w-full shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-emerald-700 border-b border-emerald-800 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="w-4 h-4 shrink-0" />
+                <h2 id="fulfill-jo-title" className="text-sm font-display font-bold truncate">
+                  Authorize Job Order Fulfillment
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setShowFulfillModal(false)}
+                aria-label="Close fulfill dialog"
+                className="p-1 text-emerald-100 hover:text-white rounded disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCompleteJobOrder} className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-emerald-950 space-y-1">
+                <div className="font-mono font-bold text-emerald-800">{selectedJo.jobNumber}</div>
+                <div className="font-semibold text-slate-900">{selectedJo.recipeName}</div>
+                <div className="text-emerald-800">
+                  Electronic sign-off is required to mark this job order Completed.
+                </div>
+              </div>
+              <div>
+                <label htmlFor="fulfill-jo-user" className="block font-semibold text-slate-700 mb-1">
+                  Authorizing User
+                </label>
+                <select
+                  id="fulfill-jo-user"
+                  value={fulfillAuthUserId}
+                  onChange={(e) => setFulfillAuthUserId(e.target.value)}
+                  className="touch-key w-full px-3 py-2 border border-slate-300 rounded bg-white text-slate-900"
+                >
+                  {authorizedFulfillUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} ({u.role}){u.hasPin ? '' : ' — No PIN set'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="fulfill-jo-pin" className="block font-semibold text-slate-700 mb-1">
+                  Password / Terminal PIN
+                </label>
+                <div className="relative">
+                  <input
+                    id="fulfill-jo-pin"
+                    type={fulfillShowPassword ? 'text' : 'password'}
+                    value={fulfillAuthPassword}
+                    onChange={(e) => setFulfillAuthPassword(e.target.value)}
+                    placeholder="Enter PIN or passcode"
+                    autoFocus
+                    className="touch-key w-full px-3 py-2 pr-10 font-mono border border-slate-300 rounded bg-white text-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFulfillShowPassword((v) => !v)}
+                    aria-label="Toggle PIN visibility"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800"
+                  >
+                    {fulfillShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              {fulfillError && (
+                <div className="p-2.5 border border-red-300 bg-red-50 text-red-800 rounded font-medium">
+                  {fulfillError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setShowFulfillModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || !fulfillAuthPassword.trim()}
+                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{saving ? 'Signing Off...' : 'Sign Off & Fulfill'}</span>
                 </button>
               </div>
             </form>

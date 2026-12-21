@@ -6,7 +6,7 @@ import type {
   StorageRequirement,
   WeightDisplayUnit
 } from '../types';
-import { displayToKg } from './calculations';
+import { displayToKg } from './calculations.ts';
 
 const VALID_ALLERGENS: Allergen[] = [
   'Wheat',
@@ -122,20 +122,56 @@ function findColumnIndex(headers: string[], aliases: string[]): { index: number;
   return { index: -1, header: '' };
 }
 
-function normalizeDateIso(raw: string): string | null {
+export type CsvDateFormat = 'DMY' | 'MDY';
+
+function formatLocalDateIso(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function isValidIsoDate(dateStr: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!Number.isInteger(year) || year < 1900 || year > 2100) return false;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return false;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+export function normalizeDateIso(raw: string, dateFormat: CsvDateFormat = 'DMY'): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return isValidIsoDate(trimmed) ? trimmed : null;
+  }
   const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(trimmed);
   if (slashMatch) {
-    const m = slashMatch[1].padStart(2, '0');
-    const d = slashMatch[2].padStart(2, '0');
-    const y = slashMatch[3];
-    return `${y}-${m}-${d}`;
+    const a = Number(slashMatch[1]);
+    const b = Number(slashMatch[2]);
+    const y = Number(slashMatch[3]);
+    let day: number;
+    let month: number;
+    if (dateFormat === 'MDY') {
+      month = a;
+      day = b;
+    } else {
+      day = a;
+      month = b;
+    }
+    const iso = formatLocalDateIso(y, month, day);
+    return isValidIsoDate(iso) ? iso : null;
   }
   const parsed = new Date(trimmed);
   if (!Number.isNaN(parsed.getTime())) {
-    return parsed.toISOString().slice(0, 10);
+    const iso = formatLocalDateIso(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate());
+    return isValidIsoDate(iso) ? iso : null;
   }
   return null;
 }
@@ -162,7 +198,7 @@ export function parseMaterialsCsv(
     return { records: [], errors: ['CSV file has no header or data rows.'], totalRows: 0 };
   }
 
-  const skuCol = findColumnIndex(headers, ['SKU', 'Material Code', 'Code', 'materialCode']);
+  const skuCol = findColumnIndex(headers, ['Material Code', 'SKU', 'Code', 'materialCode']);
   const nameCol = findColumnIndex(headers, ['Material Name', 'Name', 'Ingredient', 'Description']);
   const catCol = findColumnIndex(headers, ['Category', 'Group', 'Type']);
   const reorderCol = findColumnIndex(headers, [
@@ -209,7 +245,7 @@ export function parseMaterialsCsv(
   if (skuCol.index === -1 || nameCol.index === -1) {
     return {
       records: [],
-      errors: ['CSV must include "SKU" (or "Material Code") and "Material Name" (or "Name") columns.'],
+      errors: ['CSV must include "Material Code" (or "SKU") and "Material Name" (or "Name") columns.'],
       totalRows: rows.length
     };
   }
@@ -222,7 +258,7 @@ export function parseMaterialsCsv(
     const sku = (row[skuCol.index] ?? '').trim().toUpperCase();
     const name = (row[nameCol.index] ?? '').trim();
     if (!sku || !name) {
-      errors.push(`Row ${lineNum}: Missing SKU or Material Name.`);
+      errors.push(`Row ${lineNum}: Missing Material Code or Material Name.`);
       return;
     }
 
@@ -313,7 +349,8 @@ export function parseMaterialsCsv(
 
 export function parseLotsCsv(
   csvText: string,
-  weightUnit: WeightDisplayUnit
+  weightUnit: WeightDisplayUnit,
+  dateFormat: CsvDateFormat = 'DMY'
 ): CsvParseResult {
   const { headers, rows } = parseCsvGrid(csvText);
   if (headers.length === 0 || rows.length === 0) {
@@ -357,14 +394,15 @@ export function parseLotsCsv(
 
   const records: Record<string, unknown>[] = [];
   const errors: string[] = [];
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const todayIso = formatLocalDateIso(now.getFullYear(), now.getMonth() + 1, now.getDate());
 
   rows.forEach((row, idx) => {
     const lineNum = idx + 2;
     const lotCode = (row[lotCol.index] ?? '').trim().toUpperCase();
     const sku = (row[skuCol.index] ?? '').trim().toUpperCase();
     const rawQty = Number(String(row[qtyCol.index] ?? '').replace(/,/g, ''));
-    const expiryIso = normalizeDateIso(row[expiryCol.index] ?? '');
+    const expiryIso = normalizeDateIso(row[expiryCol.index] ?? '', dateFormat);
 
     if (!lotCode || !sku) {
       errors.push(`Row ${lineNum}: Missing Lot Code or Material Code.`);
@@ -375,7 +413,9 @@ export function parseLotsCsv(
       return;
     }
     if (!expiryIso) {
-      errors.push(`Row ${lineNum} (${lotCode}): Invalid or missing Expiry Date (use YYYY-MM-DD).`);
+      errors.push(
+        `Row ${lineNum} (${lotCode}): Invalid or missing Expiry Date (use YYYY-MM-DD or ${dateFormat === 'DMY' ? 'DD/MM/YYYY' : 'MM/DD/YYYY'}).`
+      );
       return;
     }
 
@@ -389,7 +429,9 @@ export function parseLotsCsv(
     else if (rawStatus === 'hold') qaStatus = 'Hold';
 
     const receivedIso =
-      receivedCol.index !== -1 ? normalizeDateIso(row[receivedCol.index] ?? '') ?? todayIso : todayIso;
+      receivedCol.index !== -1
+        ? normalizeDateIso(row[receivedCol.index] ?? '', dateFormat) ?? todayIso
+        : todayIso;
 
     const coaNumber =
       coaCol.index !== -1 && row[coaCol.index]?.trim()
@@ -422,7 +464,8 @@ export function parseLotsCsv(
 
 export function parseJobOrdersCsv(
   csvText: string,
-  weightUnit: WeightDisplayUnit
+  weightUnit: WeightDisplayUnit,
+  dateFormat: CsvDateFormat = 'DMY'
 ): CsvParseResult {
   const { headers, rows } = parseCsvGrid(csvText);
   if (headers.length === 0 || rows.length === 0) {
@@ -475,8 +518,13 @@ export function parseJobOrdersCsv(
           ? row[lineCol.index].trim()
           : 'Station 01 - Micro & Bench Scales',
       scheduledDate:
-        schedCol.index !== -1 ? normalizeDateIso(row[schedCol.index] ?? '') ?? undefined : undefined,
-      dueDate: dueCol.index !== -1 ? normalizeDateIso(row[dueCol.index] ?? '') ?? undefined : undefined
+        schedCol.index !== -1
+          ? normalizeDateIso(row[schedCol.index] ?? '', dateFormat) ?? undefined
+          : undefined,
+      dueDate:
+        dueCol.index !== -1
+          ? normalizeDateIso(row[dueCol.index] ?? '', dateFormat) ?? undefined
+          : undefined
     });
   });
 

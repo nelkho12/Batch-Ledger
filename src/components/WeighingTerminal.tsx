@@ -76,6 +76,7 @@ interface WeighTargetRow {
   sku: string;
   stage: string;
   lotId: string;
+  entryId?: string;
   lotCode: string;
   coaNumber: string;
   allocatedKg: number;
@@ -84,6 +85,12 @@ interface WeighTargetRow {
   tolerancePct: number;
   verified: boolean;
   actualWeighedKg?: number;
+}
+
+function getRowKey(r: Pick<WeighTargetRow, 'batchId' | 'materialId' | 'lotId' | 'entryId'>): string {
+  return r.entryId
+    ? `${r.batchId}:${r.materialId}:${r.lotId}:${r.entryId}`
+    : `${r.batchId}:${r.materialId}:${r.lotId}`;
 }
 
 export function WeighingTerminal({
@@ -198,6 +205,7 @@ export function WeighingTerminal({
             sku: alloc.sku,
             stage: alloc.stage,
             lotId: l.lotId,
+            entryId: l.entryId,
             lotCode: l.lotCode,
             coaNumber: l.coaNumber,
             allocatedKg: l.allocatedKg,
@@ -216,16 +224,14 @@ export function WeighingTerminal({
   const [selectedKey, setSelectedKey] = useState<string>('');
   const selectedRowIndex = useMemo(() => {
     if (queueRows.length === 0) return -1;
-    const idx = queueRows.findIndex((r) => `${r.batchId}:${r.materialId}:${r.lotId}` === selectedKey);
+    const idx = queueRows.findIndex((r) => getRowKey(r) === selectedKey);
     if (idx >= 0) return idx;
     const firstPending = queueRows.findIndex((r) => !r.verified);
     return firstPending >= 0 ? firstPending : 0;
   }, [queueRows, selectedKey]);
 
   const selectedRow = selectedRowIndex >= 0 ? queueRows[selectedRowIndex] : undefined;
-  const currentRowKey = selectedRow
-    ? `${selectedRow.batchId}:${selectedRow.materialId}:${selectedRow.lotId}`
-    : '';
+  const currentRowKey = selectedRow ? getRowKey(selectedRow) : '';
   const isFreeWeigh = !batch || !selectedRow;
 
   const activeMaterial = db.materials.find((m) => m.id === selectedRow?.materialId);
@@ -296,6 +302,8 @@ export function WeighingTerminal({
   const [tareOffsetKg, setTareOffsetKg] = useState<number>(0);
   const [keypadBuffer, setKeypadBuffer] = useState<string>('');
   const [keypadLocked, setKeypadLocked] = useState<boolean>(true);
+  const [keypadGrantToken, setKeypadGrantToken] = useState<string | null>(null);
+  const [lastEntryMethod, setLastEntryMethod] = useState<'scale' | 'manual'>('scale');
   const [keypadUnlockPromptOpen, setKeypadUnlockPromptOpen] = useState(false);
   const [keypadAuthUserId, setKeypadAuthUserId] = useState<string>('');
   const [keypadUnlockPassword, setKeypadUnlockPassword] = useState('');
@@ -316,12 +324,17 @@ export function WeighingTerminal({
     setKeypadUnlockPromptOpen(true);
   };
 
+  const lockKeypad = () => {
+    setKeypadLocked(true);
+    setKeypadGrantToken(null);
+    setKeypadBuffer('');
+  };
+
   const toggleKeypadLock = () => {
     if (keypadLocked) {
       openKeypadUnlockPrompt();
     } else {
-      setKeypadLocked(true);
-      setKeypadBuffer('');
+      lockKeypad();
     }
   };
 
@@ -337,8 +350,11 @@ export function WeighingTerminal({
       const res = await api.unlockKeypad({
         authUserId: keypadAuthUserId,
         authPassword: keypadUnlockPassword.trim(),
-        batchId: targetBatch?.id ?? 'free-weigh'
+        batchId: targetBatch?.id ?? 'free-weigh',
+        materialId: selectedRow?.materialId,
+        lotId: selectedRow?.lotId
       });
+      setKeypadGrantToken(res.grantToken);
       setKeypadLocked(false);
       setKeypadUnlockPromptOpen(false);
       setKeypadUnlockPassword('');
@@ -380,13 +396,14 @@ export function WeighingTerminal({
   const [checkAdjustNote, setCheckAdjustNote] = useState('');
 
   // Overdosage Second Signature
-  const availableVerifiers = db.users.filter((u) => u.name !== activeUser.name);
+  const availableVerifiers = db.users.filter((u) => u.id !== activeUser.id);
   const [secondSignerName, setSecondSignerName] = useState(
-    availableVerifiers[0]?.name ?? 'M. Alvarez'
+    availableVerifiers[0]?.name ?? ''
   );
   const [secondSignerRole, setSecondSignerRole] = useState<UserGroupRole>(
     availableVerifiers[0]?.role ?? 'Supervisor'
   );
+  const [secondSignerPassword, setSecondSignerPassword] = useState('');
 
   // Password Authorization Frame Pop-up for Re-weigh
   const authorizedReweighUsers = useMemo(
@@ -420,8 +437,11 @@ export function WeighingTerminal({
 
   const reweighZeroRef = useRef<string | null>(null);
 
-  // Reset simulated scale reading smoothly when switching item (unless polling live hardware)
+  // Reset simulated scale reading & re-lock manual keypad whenever switching batch or component
   useEffect(() => {
+    setKeypadLocked(true);
+    setKeypadGrantToken(null);
+    setLastEntryMethod('scale');
     if (!selectedRow) {
       setHoldActive(false);
       setHeldSnapshot(null);
@@ -457,6 +477,7 @@ export function WeighingTerminal({
     selectedRow?.batchId,
     selectedRow?.materialId,
     selectedRow?.lotId,
+    selectedRow?.entryId,
     effectiveTargetKg,
     isHardwareScale,
     autoPollHardware
@@ -488,6 +509,7 @@ export function WeighingTerminal({
         const reading = await api.readScaleLive(activeScale.id);
         if (cancelled) return;
         setScaleGrossKg(reading.weightKg);
+        setLastEntryMethod('scale');
         setLiveLinkInfo({
           status: 'ok',
           latencyMs: reading.latencyMs,
@@ -584,6 +606,7 @@ export function WeighingTerminal({
         setHoldActive(false);
         setHeldSnapshot(null);
         setScaleGrossKg(Math.round((valKg + tareOffsetKg) * 1000) / 1000);
+        setLastEntryMethod('manual');
         setHasWeightActivity(true);
       }
       setKeypadBuffer('');
@@ -617,7 +640,7 @@ export function WeighingTerminal({
         db.materials.find((m) => m.id === r.materialId)?.barcode?.toUpperCase() === code
     );
     if (matchedRow) {
-      const key = `${matchedRow.batchId}:${matchedRow.materialId}:${matchedRow.lotId}`;
+      const key = getRowKey(matchedRow);
       setSelectedKey(key);
       setVerifiedLotKeys((prev) => ({ ...prev, [key]: true }));
       if (batch && matchedRow.batchId !== batch.id) {
@@ -646,18 +669,16 @@ export function WeighingTerminal({
       setTareOffsetKg(scaleGrossKg);
     }
     const nextRow = queueRows.find(
-      (r) =>
-        !r.verified &&
-        `${r.batchId}:${r.materialId}:${r.lotId}` !== justConfirmedKey
+      (r) => !r.verified && getRowKey(r) !== justConfirmedKey
     );
     if (nextRow) {
-      setSelectedKey(`${nextRow.batchId}:${nextRow.materialId}:${nextRow.lotId}`);
+      setSelectedKey(getRowKey(nextRow));
     }
   };
 
   const handleConfirmWeight = async (asPreWeighed = false) => {
     if (!selectedRow) return;
-    const confirmedKey = `${selectedRow.batchId}:${selectedRow.materialId}:${selectedRow.lotId}`;
+    const confirmedKey = getRowKey(selectedRow);
     const weightToCommit = asPreWeighed ? selectedRow.allocatedKg : netScaleKg;
 
     if (selectedRow.verified) {
@@ -672,13 +693,18 @@ export function WeighingTerminal({
       await api.weighBatchIngredient(selectedRow.batchId, {
         materialId: selectedRow.materialId,
         lotId: selectedRow.lotId,
+        entryId: selectedRow.entryId,
         actualWeighedKg: weightToCommit,
         verified: true,
         operator: activeUser.name,
         scaleId: asPreWeighed ? undefined : activeScale?.id,
         preWeighed: asPreWeighed,
+        entryMethod: asPreWeighed ? undefined : lastEntryMethod,
+        keypadGrantToken: !asPreWeighed && lastEntryMethod === 'manual' ? keypadGrantToken ?? undefined : undefined,
         operatorNotes: operatorNote.trim() || undefined
       });
+      lockKeypad();
+      setLastEntryMethod('scale');
       await onRefresh();
       if (autoPrintLabel) {
         handlePrintWeighLabel({
@@ -724,7 +750,7 @@ export function WeighingTerminal({
     }
 
     const { mode, row, asPreWeighed = false, weightToCommit } = reweighPrompt;
-    const rowKey = `${row.batchId}:${row.materialId}:${row.lotId}`;
+    const rowKey = getRowKey(row);
     setReweighError(null);
     setErrorMsg(null);
     setSaving(true);
@@ -735,15 +761,20 @@ export function WeighingTerminal({
         await api.weighBatchIngredient(row.batchId, {
           materialId: row.materialId,
           lotId: row.lotId,
+          entryId: row.entryId,
           actualWeighedKg: nextKg,
           verified: true,
           operator: activeUser.name,
           scaleId: asPreWeighed ? undefined : activeScale?.id,
           preWeighed: asPreWeighed,
+          entryMethod: asPreWeighed ? undefined : lastEntryMethod,
+          keypadGrantToken: !asPreWeighed && lastEntryMethod === 'manual' ? keypadGrantToken ?? undefined : undefined,
           operatorNotes: reweighReason.trim() || operatorNote.trim() || undefined,
           authUserId: reweighAuthUserId,
           authPassword: reweighPassword.trim()
         });
+        lockKeypad();
+        setLastEntryMethod('scale');
         await onRefresh();
         if (autoPrintLabel) {
           handlePrintWeighLabel({
@@ -762,12 +793,15 @@ export function WeighingTerminal({
         await api.weighBatchIngredient(row.batchId, {
           materialId: row.materialId,
           lotId: row.lotId,
+          entryId: row.entryId,
           verified: false,
           operator: activeUser.name,
           operatorNotes: reweighReason.trim() || 'Re-weigh requested from Component Weigh Queue',
           authUserId: reweighAuthUserId,
           authPassword: reweighPassword.trim()
         });
+        lockKeypad();
+        setLastEntryMethod('scale');
         await onRefresh();
         reweighZeroRef.current = rowKey;
         setSelectedKey(rowKey);
@@ -802,11 +836,16 @@ export function WeighingTerminal({
       await api.partialWeighBatchIngredient(selectedRow.batchId, {
         materialId: selectedRow.materialId,
         lotId: selectedRow.lotId,
+        entryId: selectedRow.entryId,
         partialKg: netScaleKg,
         nextLotId: nextLotId || undefined,
         operator: activeUser.name,
-        scaleId: activeScale?.id
+        scaleId: activeScale?.id,
+        entryMethod: lastEntryMethod,
+        keypadGrantToken: lastEntryMethod === 'manual' ? keypadGrantToken ?? undefined : undefined
       });
+      lockKeypad();
+      setLastEntryMethod('scale');
       setShowPartialPanel(false);
       await onRefresh();
     } catch (err) {
@@ -818,18 +857,31 @@ export function WeighingTerminal({
 
   const handleOverdoseRecalc = async () => {
     if (!selectedRow) return;
+    const signer = availableVerifiers.find((u) => u.name === secondSignerName);
+    if (!signer) {
+      setErrorMsg('Select a valid second signer user.');
+      return;
+    }
+    if (!secondSignerPassword.trim()) {
+      setErrorMsg(`Enter ${signer.name}'s PIN to authorize overdosage recalculation.`);
+      return;
+    }
     setErrorMsg(null);
     setSaving(true);
     try {
       await api.recalculateOverdose(selectedRow.batchId, {
         materialId: selectedRow.materialId,
         lotId: selectedRow.lotId,
+        entryId: selectedRow.entryId,
         actualWeighedKg: netScaleKg,
         operator: activeUser.name,
-        secondSigner: secondSignerName,
-        secondSignerRole,
+        secondSigner: signer.name,
+        secondSignerUserId: signer.id,
+        secondSignerPassword: secondSignerPassword.trim(),
+        secondSignerRole: signer.role,
         scaleId: activeScale?.id
       });
+      setSecondSignerPassword('');
       await onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Overdosage recalculation failed.');
@@ -840,6 +892,8 @@ export function WeighingTerminal({
 
   const handleResizeAdjust = async () => {
     if (!targetBatch) return;
+    const signer = availableVerifiers.find((u) => u.name === secondSignerName);
+    const includeSecond = Boolean(secondSignerPassword.trim() && signer);
     setErrorMsg(null);
     setSaving(true);
     try {
@@ -847,11 +901,18 @@ export function WeighingTerminal({
         mode: resizeMode,
         newTargetBatchSizeKg: displayToKg(Number(resizeTargetInput), weightUnit),
         operator: activeUser.name,
-        secondSigner: secondSignerName,
-        secondSignerRole,
+        ...(includeSecond && signer
+          ? {
+              secondSigner: signer.name,
+              secondSignerUserId: signer.id,
+              secondSignerPassword: secondSignerPassword.trim(),
+              secondSignerRole: signer.role
+            }
+          : {}),
         checkReadingNote: checkAdjustNote.trim() || undefined,
         linearCorrection: true
       });
+      setSecondSignerPassword('');
       setShowResizePanel(false);
       setCheckAdjustNote('');
       await onRefresh();
@@ -869,6 +930,7 @@ export function WeighingTerminal({
     try {
       const reading = await api.readScaleLive(activeScale.id);
       setScaleGrossKg(reading.weightKg);
+      setLastEntryMethod('scale');
       setHasWeightActivity(true);
       setLiveLinkInfo({
         status: 'ok',
@@ -1447,18 +1509,62 @@ export function WeighingTerminal({
               </button>
             </div>
           </div>
+          {availableVerifiers.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-blue-200/80">
+              <UserCheck className="w-4 h-4 text-[#0047B3]" />
+              <span className="font-medium text-slate-700">Optional 2nd Signature:</span>
+              <select
+                value={secondSignerName}
+                onChange={(e) => {
+                  const u = availableVerifiers.find((x) => x.name === e.target.value);
+                  setSecondSignerName(e.target.value);
+                  if (u) setSecondSignerRole(u.role);
+                }}
+                className="touch-key px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900"
+              >
+                {availableVerifiers.map((u) => (
+                  <option key={u.id} value={u.name}>
+                    {u.name} ({u.role})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="password"
+                value={secondSignerPassword}
+                onChange={(e) => setSecondSignerPassword(e.target.value)}
+                placeholder="2nd signer PIN (if co-signing)"
+                className="touch-key px-2.5 py-1.5 bg-white border border-slate-300 rounded text-slate-900 font-mono w-48"
+              />
+            </div>
+          )}
         </div>
       )}
 
       {barcodeFeedback && (
-        <div className="px-4 py-2.5 border border-blue-300 bg-blue-50 text-xs font-medium text-[#0047B3]">
-          {barcodeFeedback}
+        <div className="px-4 py-2.5 border border-blue-300 bg-blue-50 text-xs font-medium text-[#0047B3] flex items-center justify-between gap-3">
+          <span>{barcodeFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setBarcodeFeedback(null)}
+            aria-label="Dismiss scan message"
+            className="p-0.5 text-[#0047B3]/70 hover:text-[#0047B3] shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
       {errorMsg && (
-        <div className="px-4 py-2.5 border border-red-300 bg-red-50 text-xs font-medium text-red-800">
-          {errorMsg}
+        <div className="px-4 py-2.5 border border-red-300 bg-red-50 text-xs font-medium text-red-800 flex items-center justify-between gap-3">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            aria-label="Dismiss error message"
+            className="p-0.5 text-red-700/70 hover:text-red-900 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -1503,6 +1609,26 @@ export function WeighingTerminal({
                       >
                         <ChevronRight className="w-4 h-4" />
                       </button>
+                      {queueRows.some((r, idx) => !r.verified && idx !== selectedRowIndex) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextAfter = queueRows.findIndex(
+                              (r, idx) => !r.verified && idx > selectedRowIndex
+                            );
+                            const nextIdx =
+                              nextAfter >= 0
+                                ? nextAfter
+                                : queueRows.findIndex(
+                                    (r, idx) => !r.verified && idx !== selectedRowIndex
+                                  );
+                            if (nextIdx >= 0) stepToQueueIndex(nextIdx);
+                          }}
+                          className="touch-key px-2.5 py-1 min-h-[34px] rounded bg-amber-400 hover:bg-amber-300 text-slate-950 font-sans font-semibold text-xs whitespace-nowrap"
+                        >
+                          Next Pending
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2721,11 +2847,18 @@ export function WeighingTerminal({
                             </option>
                           ))}
                         </select>
+                        <input
+                          type="password"
+                          value={secondSignerPassword}
+                          onChange={(e) => setSecondSignerPassword(e.target.value)}
+                          placeholder="2nd signer PIN"
+                          className="touch-key px-3 py-2 bg-white border border-red-300 rounded text-slate-900 font-mono w-36"
+                        />
                         <button
                           type="button"
-                          disabled={saving}
+                          disabled={saving || !secondSignerPassword.trim()}
                           onClick={handleOverdoseRecalc}
-                          className="touch-key inline-flex items-center gap-1.5 px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-semibold rounded"
+                          className="touch-key inline-flex items-center gap-1.5 px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-semibold rounded disabled:opacity-50"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>Recalculate Entire Recipe</span>
@@ -2780,7 +2913,7 @@ export function WeighingTerminal({
 
           <ul className="p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[460px] overflow-y-auto">
             {queueRows.map((row, idx) => {
-              const rowKey = `${row.batchId}:${row.materialId}:${row.lotId}`;
+              const rowKey = getRowKey(row);
               const isSelected = currentRowKey === rowKey;
               const matchedScale =
                 db.scales.find((s) => row.allocatedKg >= s.minKg && row.allocatedKg <= s.maxKg) ??

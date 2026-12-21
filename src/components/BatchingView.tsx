@@ -600,13 +600,7 @@ export function BatchingView({
         <button
           type="button"
           disabled={saving}
-          onClick={() => {
-            if (isTouchscreen) {
-              openFinishAuthPrompt();
-            } else {
-              void executeFinishAndAdvance();
-            }
-          }}
+          onClick={() => openFinishAuthPrompt()}
           className="touch-key min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-emerald-800 rounded whitespace-nowrap shrink-0 shadow-sm disabled:opacity-50"
         >
           <CheckCircle2 className="w-4 h-4 shrink-0" />

@@ -5,13 +5,138 @@ const RUNTIME_SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
-const revokedTokenIds = new Set<string>();
+const KEYPAD_GRANT_TTL_MS = 5 * 60 * 1000;
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_LOCKOUT_MS = 15 * 60 * 1000;
+const MAX_USER_FAILURES = 5;
+const MAX_IP_FAILURES = 20;
+
+const revokedTokenIds = new Map<string, number>();
+
+interface FailureTracker {
+  failures: number[];
+  lockedUntil: number;
+}
+
+const userFailures = new Map<string, FailureTracker>();
+const ipFailures = new Map<string, FailureTracker>();
+
+function pruneRevokedTokens(): void {
+  const now = Date.now();
+  for (const [jti, exp] of revokedTokenIds) {
+    if (now > exp) revokedTokenIds.delete(jti);
+  }
+}
+
+function getTracker(map: Map<string, FailureTracker>, key: string): FailureTracker {
+  let tracker = map.get(key);
+  if (!tracker) {
+    tracker = { failures: [], lockedUntil: 0 };
+    map.set(key, tracker);
+  }
+  const cutoff = Date.now() - AUTH_WINDOW_MS;
+  tracker.failures = tracker.failures.filter((t) => t > cutoff);
+  if (tracker.lockedUntil && Date.now() >= tracker.lockedUntil) {
+    tracker.lockedUntil = 0;
+  }
+  return tracker;
+}
+
+function pruneTrackers(map: Map<string, FailureTracker>): void {
+  if (map.size < 200) return;
+  const now = Date.now();
+  const cutoff = now - AUTH_WINDOW_MS;
+  for (const [key, tracker] of map) {
+    if (tracker.lockedUntil <= now && tracker.failures.every((t) => t <= cutoff)) {
+      map.delete(key);
+    }
+  }
+}
+
+export function checkAuthRateLimit(
+  scope: 'login' | 'pin',
+  userKey: string,
+  ip: string
+): { allowed: true } | { allowed: false; retryAfterSec: number; error: string } {
+  const now = Date.now();
+  const uTracker = getTracker(userFailures, `${scope}:${userKey}`);
+  if (uTracker.lockedUntil > now) {
+    const retryAfterSec = Math.max(1, Math.ceil((uTracker.lockedUntil - now) / 1000));
+    return {
+      allowed: false,
+      retryAfterSec,
+      error: `Too many failed attempts for this account. Try again in ${Math.ceil(retryAfterSec / 60)} min.`
+    };
+  }
+  const iTracker = getTracker(ipFailures, `${scope}:${ip}`);
+  if (iTracker.lockedUntil > now) {
+    const retryAfterSec = Math.max(1, Math.ceil((iTracker.lockedUntil - now) / 1000));
+    return {
+      allowed: false,
+      retryAfterSec,
+      error: `Too many failed authentication attempts from this workstation. Try again in ${Math.ceil(retryAfterSec / 60)} min.`
+    };
+  }
+  return { allowed: true };
+}
+
+export function recordAuthFailure(
+  scope: 'login' | 'pin',
+  userKey: string,
+  ip: string
+): { locked: boolean; attempts: number; retryAfterSec: number } {
+  const now = Date.now();
+  const uTracker = getTracker(userFailures, `${scope}:${userKey}`);
+  uTracker.failures.push(now);
+  let locked = false;
+  let retryAfterSec = 0;
+
+  if (uTracker.failures.length >= MAX_USER_FAILURES) {
+    uTracker.lockedUntil = now + AUTH_LOCKOUT_MS;
+    uTracker.failures = [];
+    locked = true;
+    retryAfterSec = Math.ceil(AUTH_LOCKOUT_MS / 1000);
+  }
+
+  const iTracker = getTracker(ipFailures, `${scope}:${ip}`);
+  iTracker.failures.push(now);
+  if (iTracker.failures.length >= MAX_IP_FAILURES) {
+    iTracker.lockedUntil = now + AUTH_LOCKOUT_MS;
+    iTracker.failures = [];
+    locked = true;
+    retryAfterSec = Math.max(retryAfterSec, Math.ceil(AUTH_LOCKOUT_MS / 1000));
+  }
+
+  pruneTrackers(userFailures);
+  pruneTrackers(ipFailures);
+
+  return { locked, attempts: uTracker.failures.length, retryAfterSec };
+}
+
+export function clearAuthFailures(scope: 'login' | 'pin', userKey: string): void {
+  userFailures.delete(`${scope}:${userKey}`);
+}
 
 export interface SessionPayload {
   jti: string;
   userId: string;
   name: string;
   role: UserGroupRole;
+  firebaseUid?: string;
+  tokenVersion: number;
+  exp: number;
+}
+
+export interface KeypadGrantPayload {
+  jti: string;
+  purpose: 'keypad-unlock';
+  operatorId: string;
+  authorizedBy: string;
+  authorizedById: string;
+  batchId: string;
+  materialId?: string;
+  lotId?: string;
+  firebaseUid?: string;
   exp: number;
 }
 
@@ -50,14 +175,7 @@ export function verifyEnvAdminPasscode(pin: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function signSessionToken(user: WorkstationUser): string {
-  const payload: SessionPayload = {
-    jti: crypto.randomUUID(),
-    userId: user.id,
-    name: user.name,
-    role: user.role,
-    exp: Date.now() + SESSION_TTL_MS
-  };
+function signPayload(payload: object): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto
     .createHmac('sha256', RUNTIME_SESSION_SECRET)
@@ -66,7 +184,7 @@ export function signSessionToken(user: WorkstationUser): string {
   return `${encoded}.${sig}`;
 }
 
-export function verifySessionToken(token: string): SessionPayload | null {
+function verifySignedPayload<T>(token: string): T | null {
   if (!token) return null;
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;
@@ -86,21 +204,104 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as SessionPayload;
-    if (!parsed.userId || !parsed.role || !parsed.jti || !parsed.exp) return null;
-    if (Date.now() > parsed.exp) return null;
-    if (revokedTokenIds.has(parsed.jti)) return null;
-    return parsed;
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as T;
   } catch {
     return null;
   }
 }
 
-export function revokeSessionToken(token: string): void {
-  const payload = verifySessionToken(token);
-  if (payload?.jti) {
-    revokedTokenIds.add(payload.jti);
+export function signSessionToken(user: WorkstationUser, firebaseUid?: string): string {
+  const payload: SessionPayload = {
+    jti: crypto.randomUUID(),
+    userId: user.id,
+    name: user.name,
+    role: user.role,
+    firebaseUid,
+    tokenVersion: user.tokenVersion ?? 0,
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  return signPayload(payload);
+}
+
+export function verifySessionToken(
+  token: string,
+  expectedFirebaseUid?: string
+): SessionPayload | null {
+  const parsed = verifySignedPayload<SessionPayload>(token);
+  if (!parsed) return null;
+  if (!parsed.userId || !parsed.role || !parsed.jti || !parsed.exp) return null;
+  if (Date.now() > parsed.exp) return null;
+  pruneRevokedTokens();
+  if (revokedTokenIds.has(parsed.jti)) return null;
+  if (expectedFirebaseUid) {
+    if (!parsed.firebaseUid || parsed.firebaseUid !== expectedFirebaseUid) {
+      return null;
+    }
   }
+  return parsed;
+}
+
+export function revokeSessionToken(token: string): void {
+  const payload = verifySignedPayload<SessionPayload>(token);
+  if (payload?.jti && payload.exp) {
+    pruneRevokedTokens();
+    revokedTokenIds.set(payload.jti, payload.exp);
+  }
+}
+
+export function issueKeypadGrantToken(params: {
+  operatorId: string;
+  authorizer: WorkstationUser;
+  batchId: string;
+  materialId?: string;
+  lotId?: string;
+  firebaseUid?: string;
+}): { token: string; expiresAt: string } {
+  const exp = Date.now() + KEYPAD_GRANT_TTL_MS;
+  const payload: KeypadGrantPayload = {
+    jti: crypto.randomUUID(),
+    purpose: 'keypad-unlock',
+    operatorId: params.operatorId,
+    authorizedBy: params.authorizer.name,
+    authorizedById: params.authorizer.id,
+    batchId: params.batchId,
+    materialId: params.materialId || undefined,
+    lotId: params.lotId || undefined,
+    firebaseUid: params.firebaseUid,
+    exp
+  };
+  return {
+    token: signPayload(payload),
+    expiresAt: new Date(exp).toISOString()
+  };
+}
+
+export function verifyKeypadGrantToken(
+  token: string | undefined,
+  expected: {
+    operatorId: string;
+    batchId: string;
+    materialId?: string;
+    lotId?: string;
+    firebaseUid?: string;
+  }
+): KeypadGrantPayload | null {
+  if (!token) return null;
+  const parsed = verifySignedPayload<KeypadGrantPayload>(token);
+  if (!parsed || parsed.purpose !== 'keypad-unlock') return null;
+  if (!parsed.jti || !parsed.exp || Date.now() > parsed.exp) return null;
+  if (parsed.operatorId !== expected.operatorId) return null;
+  if (parsed.batchId !== expected.batchId) return null;
+  if (expected.firebaseUid && parsed.firebaseUid && parsed.firebaseUid !== expected.firebaseUid) {
+    return null;
+  }
+  if (parsed.materialId && expected.materialId && parsed.materialId !== expected.materialId) {
+    return null;
+  }
+  if (parsed.lotId && expected.lotId && parsed.lotId !== expected.lotId) {
+    return null;
+  }
+  return parsed;
 }
 
 export function sanitizeUser(user: WorkstationUser): WorkstationUser {

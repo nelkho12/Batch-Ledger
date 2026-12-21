@@ -128,7 +128,7 @@ service cloud.firestore {
 
     function isValidPlantWorkspace(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'counters', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
         data.ownerUid == request.auth.uid &&
@@ -136,6 +136,7 @@ service cloud.firestore {
         data.weightUnit in ['kg', 'g'] &&
         isOptionalValidTouchscreenSettings(data) &&
         (!('jobHoldAccessBackfilled' in data) || data.jobHoldAccessBackfilled is bool) &&
+        (!('counters' in data) || data.counters is map) &&
         data.authSetupComplete is bool &&
         isOptionalBoundedString(data, 'updatedBy', 120) &&
         isOptionalBoundedString(data, 'updatedAtIso', 40);
@@ -218,7 +219,7 @@ service cloud.firestore {
           'category', 'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
           'targetSpecs', 'storageInstructions', 'ingredients', 'processSteps',
           'ccpSteps', 'updatedAtIso', 'approvedBy', 'submittedForQaAt',
-          'submittedForQaBy', 'createdAt', 'updatedAt'
+          'submittedForQaBy', 'submittedForQaById', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
@@ -240,7 +241,8 @@ service cloud.firestore {
         data.updatedAtIso is string && data.updatedAtIso.size() <= 40 &&
         data.approvedBy is string && data.approvedBy.size() <= 120 &&
         isOptionalBoundedString(data, 'submittedForQaAt', 40) &&
-        isOptionalBoundedString(data, 'submittedForQaBy', 120);
+        isOptionalBoundedString(data, 'submittedForQaBy', 120) &&
+        isOptionalBoundedString(data, 'submittedForQaById', 128);
     }
 
     function isValidRecipeApproval(data) {
@@ -536,7 +538,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'ownerUid', 'name', 'role', 'badgeBarcode',
-          'permissions', 'functionAccess', 'pinHash', 'createdAt', 'updatedAt'
+          'permissions', 'functionAccess', 'pinHash', 'tokenVersion', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
@@ -546,7 +548,8 @@ service cloud.firestore {
         data.badgeBarcode is string && data.badgeBarcode.size() >= 1 && data.badgeBarcode.size() <= 64 &&
         isBoundedStringList(data.permissions, 40) &&
         isBoundedStringList(data.functionAccess, 40) &&
-        isOptionalBoundedString(data, 'pinHash', 300);
+        isOptionalBoundedString(data, 'pinHash', 300) &&
+        isOptionalNumber(data, 'tokenVersion');
     }
 
     function isValidAuditTrailEntry(data) {
@@ -591,7 +594,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         validUpdateTimestamps(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
+          'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'counters', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
         ]);
       allow delete: if false;
 
@@ -664,7 +667,7 @@ service cloud.firestore {
             'standardBatchSizeKg', 'expectedYieldPct', 'shelfLifeDays',
             'targetSpecs', 'storageInstructions', 'ingredients', 'processSteps',
             'ccpSteps', 'updatedAtIso', 'approvedBy', 'submittedForQaAt',
-            'submittedForQaBy', 'updatedAt'
+            'submittedForQaBy', 'submittedForQaById', 'updatedAt'
           ]);
         allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recipeId) &&
           existing().ownerUid == request.auth.uid;
@@ -835,7 +838,7 @@ service cloud.firestore {
           validUpdateTimestamps(incoming()) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'role', 'badgeBarcode', 'permissions', 'functionAccess',
-            'pinHash', 'updatedAt'
+            'pinHash', 'tokenVersion', 'updatedAt'
           ]);
         allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(wsUserId) &&
           existing().ownerUid == request.auth.uid;

@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import type {
   AuditTrailEntry,
   BatchRun,
@@ -28,6 +31,9 @@ interface FirebaseAppletConfig {
 
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as FirebaseAppletConfig;
+
+const adminApp = getApps().length ? getApp() : initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAdminAuth(adminApp);
 
 const DOCS_PARENT = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 const REST_BASE = `https://firestore.googleapis.com/v1/${DOCS_PARENT}`;
@@ -229,52 +235,85 @@ export class FirebaseAuthError extends Error {
   }
 }
 
-export function decodeFirebaseToken(token: string): {
+export interface VerifiedFirebaseToken {
   uid: string;
   email?: string;
   emailVerified: boolean;
-} {
-  const parts = token.split('.');
-  if (parts.length !== 3) {
+}
+
+const verifiedTokenCache = new Map<string, { claims: VerifiedFirebaseToken; cacheUntilMs: number }>();
+
+function tokenCacheKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function getCachedVerifiedToken(token: string): VerifiedFirebaseToken | null {
+  const key = tokenCacheKey(token);
+  const hit = verifiedTokenCache.get(key);
+  if (!hit) return null;
+  if (Date.now() >= hit.cacheUntilMs) {
+    verifiedTokenCache.delete(key);
+    return null;
+  }
+  return hit.claims;
+}
+
+export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseToken> {
+  if (!token || token.split('.').length !== 3) {
     throw new FirebaseAuthError('Invalid Firebase authentication token.', 401);
   }
+  const cached = getCachedVerifiedToken(token);
+  if (cached) return cached;
+
   try {
-    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf-8');
-    const payload = JSON.parse(payloadJson) as {
-      sub?: string;
-      user_id?: string;
-      email?: string;
-      email_verified?: boolean;
-      exp?: number;
-    };
-    const uid = payload.sub || payload.user_id || '';
-    if (!uid) {
+    const decoded = await adminAuth.verifyIdToken(token);
+    if (!decoded.uid) {
       throw new FirebaseAuthError('Firebase token missing user subject.', 401);
     }
-    if (payload.exp && Date.now() >= payload.exp * 1000) {
-      throw new FirebaseAuthError('Google session expired. Please refresh or sign in again.', 401);
-    }
-    if (payload.email_verified !== true) {
+    if (decoded.email_verified !== true) {
       throw new FirebaseAuthError('Verified Google email is required for cloud access.', 403);
     }
-    return {
-      uid,
-      email: payload.email,
+    const claims: VerifiedFirebaseToken = {
+      uid: decoded.uid,
+      email: decoded.email,
       emailVerified: true
     };
+    const expMs = decoded.exp ? decoded.exp * 1000 : Date.now() + 60_000;
+    const cacheUntilMs = Math.min(expMs - 5_000, Date.now() + 60_000);
+    if (cacheUntilMs > Date.now()) {
+      if (verifiedTokenCache.size > 500) {
+        const now = Date.now();
+        for (const [k, v] of verifiedTokenCache) {
+          if (now >= v.cacheUntilMs) verifiedTokenCache.delete(k);
+        }
+      }
+      verifiedTokenCache.set(tokenCacheKey(token), { claims, cacheUntilMs });
+    }
+    return claims;
   } catch (err) {
     if (err instanceof FirebaseAuthError) throw err;
-    throw new FirebaseAuthError('Unable to parse Firebase authentication token.', 401);
+    throw new FirebaseAuthError('Invalid or expired Google sign-in token. Please sign in again.', 401);
   }
 }
 
-export function runWithFirebaseContext<T>(token: string, fn: () => T): T {
-  const decoded = decodeFirebaseToken(token);
+export function decodeFirebaseToken(token: string): VerifiedFirebaseToken {
+  const cached = getCachedVerifiedToken(token);
+  if (!cached) {
+    throw new FirebaseAuthError('Firebase authentication token has not been verified.', 401);
+  }
+  return cached;
+}
+
+export function runWithFirebaseContext<T>(
+  token: string,
+  verified: VerifiedFirebaseToken,
+  fn: () => T
+): T {
   return requestStorage.run(
     {
       token,
-      uid: decoded.uid,
-      email: decoded.email
+      uid: verified.uid,
+      email: verified.email
     },
     fn
   );
@@ -456,6 +495,7 @@ function toPlantFields(db: ManufacturingDatabase, ownerUid: string): Record<stri
     weightUnit: db.systemSettings?.weightUnit === 'g' ? 'g' : 'kg',
     touchscreenSettings: normalizeTouchscreenSettings(db.systemSettings?.touchscreenSettings),
     ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
+    ...(db.systemSettings?.counters ? { counters: db.systemSettings.counters } : {}),
     authSetupComplete: Boolean(db.authSetupComplete),
     updatedBy: db.systemSettings?.updatedBy,
     updatedAtIso: db.systemSettings?.updatedAt
@@ -1054,7 +1094,7 @@ async function tryMigrateLegacyMainPlant(
  * and /plants/{uid}/workstationUsers (never scanning manufacturing logs/recipes/inventory).
  */
 export async function ensureAuthHydratedFromFirestore(token: string): Promise<void> {
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await verifyFirebaseIdToken(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
   if (state.authHydrated && state.db) return;
@@ -1200,12 +1240,17 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
     }
 
     state.collections.workstationUsers = userMap;
+    const rawCounters =
+      plantRaw.counters && typeof plantRaw.counters === 'object' && !Array.isArray(plantRaw.counters)
+        ? (plantRaw.counters as { batchSeq?: number; jobOrderSeq?: number; calSeq?: number })
+        : undefined;
     if (!state.db) {
       state.db = {
         systemSettings: {
           weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
           touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
           jobHoldAccessBackfilled,
+          ...(rawCounters ? { counters: rawCounters } : {}),
           updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
           updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
         },
@@ -1228,6 +1273,7 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
         weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
         touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
         jobHoldAccessBackfilled,
+        ...(rawCounters ? { counters: rawCounters } : {}),
         updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
         updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
       };
@@ -1246,7 +1292,7 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
  */
 export async function ensureWorkspaceHydratedFromFirestore(token: string): Promise<void> {
   await ensureAuthHydratedFromFirestore(token);
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await verifyFirebaseIdToken(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
   if (state.workspaceHydrated && state.db) return;
@@ -1727,4 +1773,124 @@ export async function flushDatabaseToFirestore(
   const task = state.writeChain.then(runWrite, runWrite);
   state.writeChain = task.catch(() => undefined);
   await task;
+}
+
+function mergeDocIntoWorkspace<T>(
+  state: UserWorkspaceState,
+  col: CloudSubcollection,
+  doc: FirestoreDocument
+): T {
+  const raw = fromFirestoreFields(doc.fields);
+  const id = String(raw.id || docIdFromName(doc.name));
+  const { createdAt, updatedAt, ...withoutTime } = raw;
+  void createdAt;
+  void updatedAt;
+  state.collections[col].set(id, {
+    json: stableStringify(withoutTime),
+    ownerUid: state.uid,
+    fields: withoutTime
+  });
+  const parsed = fromCollectionDocFields<T>(col, raw);
+  if (state.db) {
+    const arr = getCollectionArray(state.db, col) as { id: string }[];
+    const idx = arr.findIndex((x) => x.id === id);
+    if (idx >= 0) {
+      arr[idx] = parsed as unknown as { id: string };
+    } else {
+      arr.push(parsed as unknown as { id: string });
+    }
+  }
+  return parsed;
+}
+
+export async function ensureDocsLoaded(
+  token: string,
+  col: CloudSubcollection,
+  ids: string[]
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+  const decoded = await verifyFirebaseIdToken(token);
+  const uid = decoded.uid;
+  const state = getOrCreateUserWorkspace(uid);
+  const missing = uniqueIds.filter((id) => {
+    if (!state.db) return true;
+    const arr = getCollectionArray(state.db, col);
+    return !arr.some((item) => item.id === id);
+  });
+  if (missing.length === 0) return;
+
+  await Promise.all(
+    missing.map(async (id) => {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) return;
+      const res = await fetch(`${REST_BASE}/plants/${uid}/${col}/${id}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) return;
+      const doc = (await res.json()) as FirestoreDocument;
+      mergeDocIntoWorkspace(state, col, doc);
+    })
+  );
+}
+
+export async function findLotByCodeInFirestore(
+  token: string,
+  lotCode: string
+): Promise<InventoryLot | null> {
+  const normalized = lotCode.trim().toUpperCase();
+  if (!normalized) return null;
+  const decoded = await verifyFirebaseIdToken(token);
+  const uid = decoded.uid;
+  const state = getOrCreateUserWorkspace(uid);
+  const cached = state.db?.lots.find((l) => l.lotCode.toUpperCase() === normalized);
+  if (cached) return cached;
+
+  const docs = await executeRunQuery(`plants/${uid}`, 'lots', token, {
+    filters: [
+      { field: 'ownerUid', op: 'EQUAL', value: uid },
+      { field: 'lotCode', op: 'EQUAL', value: normalized }
+    ],
+    limit: 1
+  });
+  if (docs.length === 0) return null;
+  return mergeDocIntoWorkspace<InventoryLot>(state, 'lots', docs[0]);
+}
+
+export async function ensureBatchesForJobOrderLoaded(
+  token: string,
+  jobOrderId: string
+): Promise<BatchRun[]> {
+  const decoded = await verifyFirebaseIdToken(token);
+  const uid = decoded.uid;
+  const state = getOrCreateUserWorkspace(uid);
+  const docs = await executeRunQuery(`plants/${uid}`, 'batches', token, {
+    filters: [
+      { field: 'ownerUid', op: 'EQUAL', value: uid },
+      { field: 'jobOrderId', op: 'EQUAL', value: jobOrderId }
+    ],
+    limit: 500
+  });
+  const items: BatchRun[] = [];
+  for (const doc of docs) {
+    items.push(mergeDocIntoWorkspace<BatchRun>(state, 'batches', doc));
+  }
+  return items;
+}
+
+export async function fetchAllCollectionDocs<T>(
+  token: string,
+  col: CloudSubcollection
+): Promise<T[]> {
+  const decoded = await verifyFirebaseIdToken(token);
+  const uid = decoded.uid;
+  const state = getOrCreateUserWorkspace(uid);
+  const docs = await executeRunQuery(`plants/${uid}`, col, token, {
+    filters: [{ field: 'ownerUid', op: 'EQUAL', value: uid }],
+    limit: 5000
+  });
+  const items: T[] = [];
+  for (const doc of docs) {
+    items.push(mergeDocIntoWorkspace<T>(state, col, doc));
+  }
+  return items;
 }

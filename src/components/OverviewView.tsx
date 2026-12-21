@@ -1,4 +1,4 @@
-import { ArrowRight, AlertTriangle, PackageCheck, Scale } from 'lucide-react';
+import { ArrowRight, AlertTriangle, PackageCheck, PauseCircle, Scale } from 'lucide-react';
 import type { ManufacturingDatabase, WorkstationUser } from '../types';
 import {
   daysUntil,
@@ -50,8 +50,45 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
     return due ? new Date(due).getTime() <= Date.now() : false;
   });
 
+  const heldJobOrders = db.jobOrders.filter((j) => j.status === 'On Hold');
+  const qaReviewCount = db.batches.filter((b) => b.status === 'QA Review').length;
+  const yieldBatches = db.batches.filter(
+    (b) => b.targetBatchSizeKg > 0 && typeof b.actualYieldKg === 'number' && b.actualYieldKg > 0
+  );
+  const avgYieldPct =
+    yieldBatches.length > 0
+      ? yieldBatches.reduce((sum, b) => sum + ((b.actualYieldKg ?? 0) / b.targetBatchSizeKg) * 100, 0) /
+        yieldBatches.length
+      : null;
+
   return (
     <div className="space-y-6">
+      {heldJobOrders.length > 0 && (
+        <section className="border border-red-300 bg-red-50 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <PauseCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm font-display font-semibold text-red-950">
+                {heldJobOrders.length} Job {heldJobOrders.length === 1 ? 'Order' : 'Orders'} on Hold
+              </div>
+              <p className="text-xs text-red-900 mt-0.5">
+                {heldJobOrders
+                  .slice(0, 3)
+                  .map((j) => `${j.jobNumber}${j.holdReason ? ` (${j.holdReason})` : ''}`)
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('jobOrders', heldJobOrders[0].id)}
+            className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded whitespace-nowrap shrink-0"
+          >
+            <span>Review Hold</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </section>
+      )}
       {dueRoutineScales.length > 0 && (
         <section className="border border-amber-400 bg-amber-50 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -118,7 +155,7 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-px bg-slate-200">
             {activeBatches.map((batch) => {
               const totalLots = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
               const verifiedLots = batch.allocations.reduce(
@@ -131,7 +168,7 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
                   key={batch.id}
                   type="button"
                   onClick={() => onNavigate('batches', batch.id)}
-                  className="touch-key p-5 text-left hover:bg-blue-50/60 transition-colors flex flex-col justify-between gap-4"
+                  className="touch-key p-5 text-left bg-white hover:bg-blue-50/70 transition-colors flex flex-col justify-between gap-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0047B3]"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -178,29 +215,42 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
       </section>
 
       {/* KPI Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 border border-slate-300 bg-white divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
-        <div className="p-5">
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 border border-slate-300 bg-slate-200 gap-px">
+        <button
+          type="button"
+          onClick={() => onNavigate('inventory')}
+          className="p-5 bg-white text-left hover:bg-blue-50/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0047B3]"
+        >
           <div className="text-xs font-medium text-slate-600">Released Raw Inventory</div>
           <div className="mt-2 text-2xl font-semibold text-slate-900 font-mono tabular-nums">
             {formatKg(totalReleasedInventoryKg, 1, weightUnit)}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {db.lots.filter((l) => l.qaStatus === 'Released' && l.qtyAvailableKg > 0).length} active lots across{' '}
+            {db.lots.filter((l) => l.qaStatus === 'Released' && l.qtyAvailableKg > 0).length} active lots ·{' '}
             {db.materials.length} materials
           </div>
-        </div>
+        </button>
 
-        <div className="p-5">
+        <button
+          type="button"
+          onClick={() => onNavigate('batches')}
+          className="p-5 bg-white text-left hover:bg-blue-50/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0047B3]"
+        >
           <div className="text-xs font-medium text-slate-600">Active &amp; Pending Batches</div>
           <div className="mt-2 text-2xl font-semibold text-[#0047B3] font-mono tabular-nums">
             {activeBatches.length}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {releasedBatches.length} released batches in audit log
+            {qaReviewCount > 0 ? `${qaReviewCount} awaiting QA · ` : ''}
+            {releasedBatches.length} released{avgYieldPct !== null ? ` · ${avgYieldPct.toFixed(1)}% avg yield` : ''}
           </div>
-        </div>
+        </button>
 
-        <div className="p-5">
+        <button
+          type="button"
+          onClick={() => onNavigate('inventory')}
+          className="p-5 bg-white text-left hover:bg-blue-50/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0047B3]"
+        >
           <div className="text-xs font-medium text-slate-600">QA Quarantine / Hold Lots</div>
           <div className="mt-2 text-2xl font-semibold text-amber-700 font-mono tabular-nums">
             {quarantineLots.length}
@@ -213,9 +263,13 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
             )}{' '}
             awaiting clearance
           </div>
-        </div>
+        </button>
 
-        <div className="p-5">
+        <button
+          type="button"
+          onClick={() => onNavigate('inventory')}
+          className="p-5 bg-white text-left hover:bg-blue-50/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0047B3]"
+        >
           <div className="text-xs font-medium text-slate-600">Low-Stock &amp; 90-Day Expiry</div>
           <div className="mt-2 text-2xl font-semibold text-slate-900 font-mono tabular-nums">
             {lowStockMaterials.length} / {expiringLots.length}
@@ -223,7 +277,7 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
           <div className="mt-1 text-xs text-slate-500">
             Reorder alerts / FEFO expiry watchlist
           </div>
-        </div>
+        </button>
       </section>
 
       {/* Main Split: Active Job Orders & Scale Queue + Alerts */}
@@ -376,42 +430,50 @@ export function OverviewView({ db, activeUser, onNavigate, onOpenNewBatch }: Ove
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-sm">
-                  {db.jobOrders.slice(0, 4).map((jo) => {
-                    const joBatches = db.batches.filter(
-                      (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
-                    );
-                    const batchedKg = joBatches.reduce((s, b) => s + b.targetBatchSizeKg, 0);
-                    return (
-                      <tr key={jo.id} className="hover:bg-blue-50/40 transition-colors">
-                        <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900">
-                          {jo.jobNumber}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="font-medium text-slate-900">{jo.recipeName}</div>
-                          <div className="text-xs text-slate-500 mt-0.5">{jo.customerOrOrderRef}</div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-900">
-                          {formatWeightNumber(batchedKg, weightUnit, 0)} / {formatWeight(jo.targetTotalQtyKg, weightUnit, 0)}
-                        </td>
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700">
-                          {joBatches.length} spawned
-                        </td>
-                        <td className="py-3 px-4">
-                          <StatusLabel status={jo.status} />
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => onNavigate('jobOrders', jo.id)}
-                            className="touch-key inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
-                          >
-                            <span>Open</span>
-                            <ArrowRight className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {db.jobOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 px-4 text-center text-sm text-slate-500">
+                        No job orders scheduled yet. Create a job order to dispatch floor batches.
+                      </td>
+                    </tr>
+                  ) : (
+                    db.jobOrders.slice(0, 4).map((jo) => {
+                      const joBatches = db.batches.filter(
+                        (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+                      );
+                      const batchedKg = joBatches.reduce((s, b) => s + b.targetBatchSizeKg, 0);
+                      return (
+                        <tr key={jo.id} className="hover:bg-blue-50/40 transition-colors">
+                          <td className="py-3 px-4 font-mono text-xs font-semibold text-slate-900">
+                            {jo.jobNumber}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-medium text-slate-900">{jo.recipeName}</div>
+                            <div className="text-xs text-slate-500 mt-0.5">{jo.customerOrOrderRef}</div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-900">
+                            {formatWeightNumber(batchedKg, weightUnit, 0)} / {formatWeight(jo.targetTotalQtyKg, weightUnit, 0)}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700">
+                            {joBatches.length} spawned
+                          </td>
+                          <td className="py-3 px-4">
+                            <StatusLabel status={jo.status} />
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('jobOrders', jo.id)}
+                              className="touch-key inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
+                            >
+                              <span>Open</span>
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>

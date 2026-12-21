@@ -17,6 +17,7 @@ import {
   Printer,
   RotateCcw,
   Scale,
+  Search,
   Send,
   ShieldCheck,
   Trash2,
@@ -711,13 +712,26 @@ export function RecipesView({
           </div>
 
           <div className="p-3 border-b border-slate-200 bg-slate-50 space-y-2.5">
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search code, product, category..."
-              className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
-            />
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search code, product, category..."
+                className="touch-key w-full pl-8 pr-8 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear recipe search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-1">
               {STATUS_FILTERS.map((st) => {
                 const count =
@@ -745,8 +759,20 @@ export function RecipesView({
 
           <ul className="divide-y divide-slate-200 max-h-[640px] overflow-y-auto">
             {filteredRecipes.length === 0 ? (
-              <li className="p-6 text-center text-xs text-slate-500">
-                No formulations match the current filter.
+              <li className="p-6 text-center text-xs text-slate-500 space-y-2">
+                <div>No formulations match the current filter.</div>
+                {(statusFilter !== 'All' || search.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter('All');
+                      setSearch('');
+                    }}
+                    className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded"
+                  >
+                    Clear Filters
+                  </button>
+                )}
               </li>
             ) : (
               filteredRecipes.map((recipe) => {

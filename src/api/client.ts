@@ -143,8 +143,21 @@ export const api = {
       method: 'POST'
     }),
 
-  unlockKeypad: (data: { authUserId?: string; authPassword: string; batchId?: string }) =>
-    requestJson<{ ok: boolean; authorizedBy: string; role: UserGroupRole }>('/api/auth/unlock-keypad', {
+  unlockKeypad: (data: {
+    authUserId?: string;
+    authPassword: string;
+    batchId: string;
+    materialId?: string;
+    lotId?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      authorizedBy: string;
+      role: UserGroupRole;
+      grantToken: string;
+      expiresAt: string;
+      batchId: string;
+    }>('/api/auth/unlock-keypad', {
       method: 'POST',
       body: JSON.stringify(data)
     }),
@@ -495,11 +508,14 @@ export const api = {
     data: {
       materialId: string;
       lotId: string;
+      entryId?: string;
       actualWeighedKg?: number;
       verified: boolean;
       operator?: string;
       scaleId?: string;
       preWeighed?: boolean;
+      entryMethod?: 'scale' | 'manual';
+      keypadGrantToken?: string;
       operatorNotes?: string;
       authUserId?: string;
       authPassword?: string;
@@ -524,10 +540,13 @@ export const api = {
     data: {
       materialId: string;
       lotId: string;
+      entryId?: string;
       partialKg: number;
       nextLotId?: string;
       operator?: string;
       scaleId?: string;
+      entryMethod?: 'scale' | 'manual';
+      keypadGrantToken?: string;
     }
   ) =>
     requestJson<BatchRun>(`/api/batches/${batchId}/partial-weigh`, {
@@ -540,9 +559,12 @@ export const api = {
     data: {
       materialId: string;
       lotId: string;
+      entryId?: string;
       actualWeighedKg: number;
       operator: string;
-      secondSigner: string;
+      secondSigner?: string;
+      secondSignerUserId?: string;
+      secondSignerPassword?: string;
       secondSignerRole?: UserGroupRole;
       scaleId?: string;
     }
@@ -559,6 +581,8 @@ export const api = {
       newTargetBatchSizeKg: number;
       operator: string;
       secondSigner?: string;
+      secondSignerUserId?: string;
+      secondSignerPassword?: string;
       secondSignerRole?: UserGroupRole;
       checkReadingNote?: string;
       linearCorrection?: boolean;
@@ -612,8 +636,10 @@ export const api = {
   signBatchSecondSignature: (
     batchId: string,
     data: {
-      signedBy: string;
-      role: UserGroupRole;
+      signedBy?: string;
+      secondSignerUserId?: string;
+      secondSignerPassword: string;
+      role?: UserGroupRole;
       reason: string;
       primaryOperator?: string;
     }
@@ -665,9 +691,11 @@ export const api = {
     batchId: string,
     data: {
       decision: 'Released' | 'Rejected';
-      qaReleaseBy: string;
+      qaReleaseBy?: string;
       qaReleaseNotes: string;
       secondSigner?: string;
+      secondSignerUserId?: string;
+      secondSignerPassword?: string;
       secondSignerRole?: UserGroupRole;
     }
   ) =>

@@ -393,19 +393,23 @@ export function parseAsciiWeightFrame(
     return { unit: 'kg', stable: false, error: `Invalid numeric reading in frame: "${line}"` };
   }
 
-  const lower = line.toLowerCase();
+  const afterNum = line.slice((match.index ?? 0) + match[0].length);
+  const directUnitMatch = /^\s*(kg|mg|g|lb)\b/i.exec(afterNum);
+  const fallbackUnitMatch = /(?:^|[\s,0-9])(kg|mg|g|lb)\b/i.exec(line);
+  const matchedUnit = (directUnitMatch?.[1] ?? fallbackUnitMatch?.[1] ?? 'kg').toLowerCase();
+
   let unit = 'kg';
   let unitMultiplier = 1;
-  if (/\bkg\b/.test(lower)) {
+  if (matchedUnit === 'kg') {
     unit = 'kg';
     unitMultiplier = 1;
-  } else if (/\bmg\b/.test(lower)) {
+  } else if (matchedUnit === 'mg') {
     unit = 'mg';
     unitMultiplier = 0.000001;
-  } else if (/\bg\b/.test(lower)) {
+  } else if (matchedUnit === 'g') {
     unit = 'g';
     unitMultiplier = 0.001;
-  } else if (/\blb\b/.test(lower)) {
+  } else if (matchedUnit === 'lb') {
     unit = 'lb';
     unitMultiplier = 0.45359237;
   }

@@ -68,7 +68,7 @@ export function buildCollationItems(batch: BatchRun, preCollated = false): Colla
   for (const alloc of batch.allocations) {
     for (const l of alloc.lotsUsed) {
       seq += 1;
-      const id = `${alloc.materialId}:${l.lotId}`;
+      const id = l.entryId ? `${alloc.materialId}:${l.lotId}:${l.entryId}` : `${alloc.materialId}:${l.lotId}`;
       const prev = existingMap.get(id);
       const weighedKg = roundKg(l.actualWeighedKg ?? l.allocatedKg);
       items.push({
@@ -585,6 +585,9 @@ export function allocateFefoLots(
 ): { allocations: BatchIngredientAllocation[]; errors: string[] } {
   const errors: string[] = [];
   const allocations: BatchIngredientAllocation[] = [];
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const runningReservedByLot = new Map<string, number>();
 
   for (const ing of recipe.ingredients) {
     const mat = materials.find((m) => m.id === ing.materialId);
@@ -599,7 +602,13 @@ export function allocateFefoLots(
 
     if (customEntry && customEntry.lotsUsed.length > 0) {
       let sumAllocated = 0;
+      const seenLotIds = new Set<string>();
       for (const req of customEntry.lotsUsed) {
+        if (seenLotIds.has(req.lotId)) {
+          errors.push(`Duplicate lot ${req.lotId} listed for ${mat.name}. Combine into one allocation entry.`);
+          continue;
+        }
+        seenLotIds.add(req.lotId);
         const lot = lots.find((l) => l.id === req.lotId && l.materialId === ing.materialId);
         if (!lot) {
           errors.push(`Selected lot ${req.lotId} does not belong to ${mat.name}.`);
@@ -611,9 +620,16 @@ export function allocateFefoLots(
           );
           continue;
         }
-        const freeKg = roundKg(lot.qtyAvailableKg - lot.qtyReservedKg);
+        if (lot.expiryDate && lot.expiryDate < todayIso) {
+          errors.push(
+            `Lot ${lot.lotCode} (${mat.name}) expired on ${lot.expiryDate} and cannot be allocated.`
+          );
+          continue;
+        }
+        const alreadyClaimed = runningReservedByLot.get(lot.id) ?? 0;
+        const freeKg = roundKg(lot.qtyAvailableKg - lot.qtyReservedKg - alreadyClaimed);
         const allocKg = roundKg(req.allocatedKg);
-        if (allocKg <= 0) {
+        if (!Number.isFinite(allocKg) || allocKg <= 0) {
           continue;
         }
         if (allocKg > freeKg + 0.001) {
@@ -622,8 +638,10 @@ export function allocateFefoLots(
           );
           continue;
         }
+        runningReservedByLot.set(lot.id, roundKg(alreadyClaimed + allocKg));
         sumAllocated = roundKg(sumAllocated + allocKg);
         lotsUsed.push({
+          entryId: makeId('le'),
           lotId: lot.id,
           lotCode: lot.lotCode,
           coaNumber: lot.coaNumber,
@@ -640,16 +658,20 @@ export function allocateFefoLots(
     } else {
       const eligibleLots = lots
         .filter((l) => l.materialId === ing.materialId && l.qaStatus === 'Released')
-        .filter((l) => roundKg(l.qtyAvailableKg - l.qtyReservedKg) > 0)
+        .filter((l) => !l.expiryDate || l.expiryDate >= todayIso)
+        .filter((l) => roundKg(l.qtyAvailableKg - l.qtyReservedKg - (runningReservedByLot.get(l.id) ?? 0)) > 0)
         .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
 
       let remaining = targetKg;
       for (const lot of eligibleLots) {
         if (remaining <= 0.0001) break;
-        const freeKg = roundKg(lot.qtyAvailableKg - lot.qtyReservedKg);
+        const alreadyClaimed = runningReservedByLot.get(lot.id) ?? 0;
+        const freeKg = roundKg(lot.qtyAvailableKg - lot.qtyReservedKg - alreadyClaimed);
         const takeKg = roundKg(Math.min(remaining, freeKg));
         if (takeKg > 0) {
+          runningReservedByLot.set(lot.id, roundKg(alreadyClaimed + takeKg));
           lotsUsed.push({
+            entryId: makeId('le'),
             lotId: lot.id,
             lotCode: lot.lotCode,
             coaNumber: lot.coaNumber,
@@ -663,7 +685,7 @@ export function allocateFefoLots(
 
       if (remaining > 0.01) {
         errors.push(
-          `Insufficient Released stock for ${mat.name}: short by ${remaining.toFixed(3)} kg (need ${targetKg.toFixed(3)} kg).`
+          `Insufficient non-expired Released stock for ${mat.name}: short by ${remaining.toFixed(3)} kg (need ${targetKg.toFixed(3)} kg).`
         );
       }
     }
