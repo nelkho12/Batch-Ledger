@@ -18,6 +18,7 @@ import type {
   WorkstationUser
 } from '../src/types.ts';
 import { createSeedDatabase } from './seed.ts';
+import { getPermissionLabels, sanitizePermissionKeys } from '../src/utils/permissions.ts';
 import { normalizeTouchscreenSettings } from '../src/utils/touchscreenSettings.ts';
 
 interface FirebaseAppletConfig {
@@ -454,6 +455,7 @@ function toPlantFields(db: ManufacturingDatabase, ownerUid: string): Record<stri
     name: 'BatchLedger Plant',
     weightUnit: db.systemSettings?.weightUnit === 'g' ? 'g' : 'kg',
     touchscreenSettings: normalizeTouchscreenSettings(db.systemSettings?.touchscreenSettings),
+    ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
     authSetupComplete: Boolean(db.authSetupComplete),
     updatedBy: db.systemSettings?.updatedBy,
     updatedAtIso: db.systemSettings?.updatedAt
@@ -1136,12 +1138,74 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
       await commitWrites(userWrites, token);
     }
 
+    let jobHoldAccessBackfilled = plantRaw.jobHoldAccessBackfilled === true;
+    if (users.length > 0 && !jobHoldAccessBackfilled) {
+      const plantName = plantDocNameForUid(uid);
+      const backfillWrites: FirestoreCommitWrite[] = [];
+      effectiveUsers = effectiveUsers.map((usr) => {
+        if (
+          (usr.role === 'Supervisor' || usr.role === 'Administrator') &&
+          (!Array.isArray(usr.functionAccess) || !usr.functionAccess.includes('action:jobHold'))
+        ) {
+          const nextAccess = sanitizePermissionKeys([
+            ...(Array.isArray(usr.functionAccess) ? usr.functionAccess : []),
+            'action:jobHold'
+          ]);
+          const nextUsr: WorkstationUser = {
+            ...usr,
+            functionAccess: nextAccess,
+            permissions: getPermissionLabels(nextAccess)
+          };
+          const prevSnap = userMap.get(usr.id);
+          const nextFields = toCollectionDocFields(
+            'workstationUsers',
+            nextUsr as unknown as Record<string, unknown>,
+            uid
+          );
+          if (prevSnap) {
+            const w = buildMinimalUpdateWrite(
+              `${plantName}/workstationUsers/${usr.id}`,
+              nextFields,
+              prevSnap.fields
+            );
+            if (w) backfillWrites.push(w);
+          }
+          userMap.set(usr.id, {
+            json: stableStringify(nextFields),
+            ownerUid: uid,
+            fields: nextFields
+          });
+          return nextUsr;
+        }
+        return usr;
+      });
+      const nextPlantFields: Record<string, unknown> = {
+        ...plantWithoutTime,
+        jobHoldAccessBackfilled: true
+      };
+      const plantBackfillWrite = buildMinimalUpdateWrite(
+        plantName,
+        nextPlantFields,
+        plantWithoutTime
+      );
+      if (plantBackfillWrite) {
+        backfillWrites.push(plantBackfillWrite);
+      }
+      if (backfillWrites.length > 0) {
+        await commitWrites(backfillWrites, token);
+      }
+      state.syncedPlantFields = nextPlantFields;
+      state.syncedPlantJson = stableStringify(nextPlantFields);
+      jobHoldAccessBackfilled = true;
+    }
+
     state.collections.workstationUsers = userMap;
     if (!state.db) {
       state.db = {
         systemSettings: {
           weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
           touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
+          jobHoldAccessBackfilled,
           updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
           updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
         },
@@ -1163,6 +1227,7 @@ export async function ensureAuthHydratedFromFirestore(token: string): Promise<vo
       state.db.systemSettings = {
         weightUnit: plantRaw.weightUnit === 'g' ? 'g' : 'kg',
         touchscreenSettings: normalizeTouchscreenSettings(plantRaw.touchscreenSettings),
+        jobHoldAccessBackfilled,
         updatedBy: plantRaw.updatedBy ? String(plantRaw.updatedBy) : undefined,
         updatedAt: plantRaw.updatedAtIso ? String(plantRaw.updatedAtIso) : undefined
       };

@@ -3,7 +3,8 @@ import type { ManufacturingDatabase } from '../src/types.ts';
 export function createSeedDatabase(): ManufacturingDatabase {
   return {
     systemSettings: {
-      weightUnit: 'kg'
+      weightUnit: 'kg',
+      jobHoldAccessBackfilled: true
     },
     materials: [],
     lots: [],
@@ -25,6 +26,7 @@ export function createSeedDatabase(): ManufacturingDatabase {
           'Start, Pause & Cancel Batches',
           'Overdosage Recalculation',
           'Create & Dispatch Job Orders',
+          'Hold / Resume Job Orders',
           'Receive Raw Material Lots',
           'Scale Calibration & Routine Tests'
         ],
@@ -34,6 +36,7 @@ export function createSeedDatabase(): ManufacturingDatabase {
           'action:batchManage',
           'action:overdoseRecalc',
           'action:jobDispatch',
+          'action:jobHold',
           'action:receiveLot',
           'action:calibrateScale'
         ]
@@ -97,6 +100,7 @@ export function createSeedDatabase(): ManufacturingDatabase {
           'Start, Pause & Cancel Batches',
           'Overdosage Recalculation',
           'Create & Dispatch Job Orders',
+          'Hold / Resume Job Orders',
           'Create, Edit & Revise Recipes',
           'Approve / Reject Recipes',
           'Receive Raw Material Lots',
@@ -115,6 +119,7 @@ export function createSeedDatabase(): ManufacturingDatabase {
           'action:batchManage',
           'action:overdoseRecalc',
           'action:jobDispatch',
+          'action:jobHold',
           'action:recipeEdit',
           'action:recipeApprove',
           'action:receiveLot',

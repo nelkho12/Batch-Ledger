@@ -121,6 +121,17 @@
   }
 }
 
+@keyframes hmi-blink-in-production {
+  0%, 45% {
+    background-color: #dbeafe;
+    box-shadow: inset 4px 0 0 #0047b3;
+  }
+  55%, 100% {
+    background-color: #ffffff;
+    box-shadow: inset 4px 0 0 #60a5fa;
+  }
+}
+
 .blink-overdose-badge {
   animation: hmi-blink-overdose-badge 0.8s linear infinite;
 }
@@ -141,6 +152,10 @@
   animation: hmi-blink-indicator 0.8s linear infinite;
 }
 
+.blink-in-production {
+  animation: hmi-blink-in-production 1.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .touch-key {
     transition: none;
@@ -152,7 +167,8 @@
   .blink-underdose-badge,
   .blink-overdose-panel,
   .blink-underdose-panel,
-  .blink-alarm-indicator {
+  .blink-alarm-indicator,
+  .blink-in-production {
     animation: none;
   }
 }

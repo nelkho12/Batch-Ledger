@@ -82,12 +82,18 @@ service cloud.firestore {
         data.touchscreenSettings.keys().hasAll([
           'resolutionPreset', 'customWidthPx', 'customHeightPx', 'fitMode',
           'uiScalePct', 'density', 'readoutSize', 'showRadialGauge',
-          'compactHeader', 'highContrast'
+          'compactHeader', 'highContrast', 'showSessionBar', 'showBatchSelector',
+          'showStageAndPick', 'showBarcodeScanner', 'showScaleSelector', 'showSopStrip',
+          'showJobOrderProgress', 'showLoadCellControls', 'showManualKeypad',
+          'showOperatorNotes', 'showComponentQueue', 'showPcSwitchButton'
         ]) &&
         data.touchscreenSettings.keys().hasOnly([
           'resolutionPreset', 'customWidthPx', 'customHeightPx', 'fitMode',
           'uiScalePct', 'density', 'readoutSize', 'showRadialGauge',
-          'compactHeader', 'highContrast'
+          'compactHeader', 'highContrast', 'showSessionBar', 'showBatchSelector',
+          'showStageAndPick', 'showBarcodeScanner', 'showScaleSelector', 'showSopStrip',
+          'showJobOrderProgress', 'showLoadCellControls', 'showManualKeypad',
+          'showOperatorNotes', 'showComponentQueue', 'showPcSwitchButton'
         ]) &&
         data.touchscreenSettings.resolutionPreset in ['auto', '800x600', '1024x768', '1280x800', '1366x768', '1920x1080', '1080x1920', 'custom'] &&
         data.touchscreenSettings.customWidthPx is number &&
@@ -104,19 +110,32 @@ service cloud.firestore {
         data.touchscreenSettings.readoutSize in ['compact', 'standard', 'large'] &&
         data.touchscreenSettings.showRadialGauge is bool &&
         data.touchscreenSettings.compactHeader is bool &&
-        data.touchscreenSettings.highContrast is bool
+        data.touchscreenSettings.highContrast is bool &&
+        data.touchscreenSettings.showSessionBar is bool &&
+        data.touchscreenSettings.showBatchSelector is bool &&
+        data.touchscreenSettings.showStageAndPick is bool &&
+        data.touchscreenSettings.showBarcodeScanner is bool &&
+        data.touchscreenSettings.showScaleSelector is bool &&
+        data.touchscreenSettings.showSopStrip is bool &&
+        data.touchscreenSettings.showJobOrderProgress is bool &&
+        data.touchscreenSettings.showLoadCellControls is bool &&
+        data.touchscreenSettings.showManualKeypad is bool &&
+        data.touchscreenSettings.showOperatorNotes is bool &&
+        data.touchscreenSettings.showComponentQueue is bool &&
+        data.touchscreenSettings.showPcSwitchButton is bool
       );
     }
 
     function isValidPlantWorkspace(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'weightUnit', 'authSetupComplete', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'touchscreenSettings', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
         data.ownerUid == request.auth.uid &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.weightUnit in ['kg', 'g'] &&
         isOptionalValidTouchscreenSettings(data) &&
+        (!('jobHoldAccessBackfilled' in data) || data.jobHoldAccessBackfilled is bool) &&
         data.authSetupComplete is bool &&
         isOptionalBoundedString(data, 'updatedBy', 120) &&
         isOptionalBoundedString(data, 'updatedAtIso', 40);
@@ -131,7 +150,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'ownerUid', 'sku', 'name', 'category', 'defaultUnitCostPerKg',
           'reorderPointKg', 'allergens', 'storageRequirement', 'defaultTolerancePct',
-          'activeContentPct', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
+          'activeContentPct', 'packingUnit', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
           'ghsSafetyText', 'barcode', 'nutritionPer100g', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -146,6 +165,7 @@ service cloud.firestore {
         data.storageRequirement is string && data.storageRequirement.size() >= 1 && data.storageRequirement.size() <= 80 &&
         isOptionalNumber(data, 'defaultTolerancePct') &&
         isOptionalNumber(data, 'activeContentPct') &&
+        (!('packingUnit' in data) || data.packingUnit in ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk']) &&
         isOptionalBool(data, 'preWeighedBag') &&
         isOptionalNumber(data, 'bagWeightKg') &&
         (!('ghsHazards' in data) || isBoundedStringList(data.ghsHazards, 10)) &&
@@ -289,8 +309,8 @@ service cloud.firestore {
           'recipeRevision', 'customerOrOrderRef', 'priority', 'status',
           'targetTotalQtyKg', 'batchSizeLimitKg', 'scheduledDate', 'dueDate',
           'validUntil', 'autoCancelExpired', 'productionLine', 'supervisor',
-          'notes', 'createdAtIso', 'completedAt', 'batchIds',
-          'createdAt', 'updatedAt'
+          'notes', 'createdAtIso', 'completedAt', 'heldAt', 'heldBy',
+          'holdReason', 'previousStatus', 'batchIds', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
@@ -302,7 +322,7 @@ service cloud.firestore {
         data.recipeRevision is string && data.recipeRevision.size() <= 32 &&
         data.customerOrOrderRef is string && data.customerOrOrderRef.size() <= 200 &&
         data.priority in ['Standard', 'Rush', 'Scheduled'] &&
-        data.status in ['Open', 'In Production', 'QA Hold', 'Completed', 'Cancelled'] &&
+        data.status in ['Open', 'In Production', 'On Hold', 'QA Hold', 'Completed', 'Cancelled'] &&
         data.targetTotalQtyKg is number && data.targetTotalQtyKg > 0 &&
         data.batchSizeLimitKg is number && data.batchSizeLimitKg > 0 &&
         data.scheduledDate is string && data.scheduledDate.size() <= 32 &&
@@ -314,6 +334,10 @@ service cloud.firestore {
         data.notes is string && data.notes.size() <= 1500 &&
         data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
         isOptionalBoundedString(data, 'completedAt', 40) &&
+        isOptionalBoundedString(data, 'heldAt', 40) &&
+        isOptionalBoundedString(data, 'heldBy', 120) &&
+        isOptionalBoundedString(data, 'holdReason', 400) &&
+        (!('previousStatus' in data) || data.previousStatus in ['Open', 'In Production', 'QA Hold']) &&
         isBoundedStringList(data.batchIds, 100);
     }
 
@@ -567,7 +591,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         validUpdateTimestamps(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'weightUnit', 'touchscreenSettings', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
+          'name', 'weightUnit', 'touchscreenSettings', 'jobHoldAccessBackfilled', 'authSetupComplete', 'updatedBy', 'updatedAtIso', 'updatedAt'
         ]);
       allow delete: if false;
 
@@ -589,7 +613,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'category', 'defaultUnitCostPerKg', 'reorderPointKg',
             'allergens', 'storageRequirement', 'defaultTolerancePct',
-            'activeContentPct', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
+            'activeContentPct', 'packingUnit', 'preWeighedBag', 'bagWeightKg', 'ghsHazards',
             'ghsSafetyText', 'barcode', 'nutritionPer100g', 'updatedAt'
           ]);
         allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
@@ -692,7 +716,8 @@ service cloud.firestore {
           validUpdateTimestamps(incoming()) &&
           !(existing().status in ['Completed', 'Cancelled']) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'completedAt', 'batchIds', 'notes', 'updatedAt'
+            'status', 'completedAt', 'heldAt', 'heldBy', 'holdReason', 'previousStatus',
+            'batchIds', 'notes', 'updatedAt'
           ]);
         allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobOrderId) &&
           existing().ownerUid == request.auth.uid;

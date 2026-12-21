@@ -92,7 +92,19 @@ export const DEFAULT_TOUCHSCREEN_SETTINGS: TouchscreenUiSettings = {
   readoutSize: 'standard',
   showRadialGauge: true,
   compactHeader: false,
-  highContrast: false
+  highContrast: false,
+  showSessionBar: true,
+  showBatchSelector: true,
+  showStageAndPick: true,
+  showBarcodeScanner: true,
+  showScaleSelector: true,
+  showSopStrip: true,
+  showJobOrderProgress: true,
+  showLoadCellControls: true,
+  showManualKeypad: true,
+  showOperatorNotes: true,
+  showComponentQueue: true,
+  showPcSwitchButton: true
 };
 
 const VALID_PRESETS = new Set<TouchscreenResolutionPreset>([
@@ -114,6 +126,10 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function readBool(val: unknown, fallback: boolean): boolean {
+  return typeof val === 'boolean' ? val : fallback;
 }
 
 export function normalizeTouchscreenSettings(raw: unknown): TouchscreenUiSettings {
@@ -147,18 +163,45 @@ export function normalizeTouchscreenSettings(raw: unknown): TouchscreenUiSetting
     uiScalePct: clampInt(obj.uiScalePct, 75, 125, DEFAULT_TOUCHSCREEN_SETTINGS.uiScalePct),
     density,
     readoutSize,
-    showRadialGauge:
-      typeof obj.showRadialGauge === 'boolean'
-        ? obj.showRadialGauge
-        : DEFAULT_TOUCHSCREEN_SETTINGS.showRadialGauge,
-    compactHeader:
-      typeof obj.compactHeader === 'boolean'
-        ? obj.compactHeader
-        : DEFAULT_TOUCHSCREEN_SETTINGS.compactHeader,
-    highContrast:
-      typeof obj.highContrast === 'boolean'
-        ? obj.highContrast
-        : DEFAULT_TOUCHSCREEN_SETTINGS.highContrast
+    showRadialGauge: readBool(obj.showRadialGauge, DEFAULT_TOUCHSCREEN_SETTINGS.showRadialGauge),
+    compactHeader: readBool(obj.compactHeader, DEFAULT_TOUCHSCREEN_SETTINGS.compactHeader),
+    highContrast: readBool(obj.highContrast, DEFAULT_TOUCHSCREEN_SETTINGS.highContrast),
+    showSessionBar: readBool(obj.showSessionBar, DEFAULT_TOUCHSCREEN_SETTINGS.showSessionBar),
+    showBatchSelector: readBool(
+      obj.showBatchSelector,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showBatchSelector
+    ),
+    showStageAndPick: readBool(obj.showStageAndPick, DEFAULT_TOUCHSCREEN_SETTINGS.showStageAndPick),
+    showBarcodeScanner: readBool(
+      obj.showBarcodeScanner,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showBarcodeScanner
+    ),
+    showScaleSelector: readBool(
+      obj.showScaleSelector,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showScaleSelector
+    ),
+    showSopStrip: readBool(obj.showSopStrip, DEFAULT_TOUCHSCREEN_SETTINGS.showSopStrip),
+    showJobOrderProgress: readBool(
+      obj.showJobOrderProgress,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showJobOrderProgress
+    ),
+    showLoadCellControls: readBool(
+      obj.showLoadCellControls,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showLoadCellControls
+    ),
+    showManualKeypad: readBool(obj.showManualKeypad, DEFAULT_TOUCHSCREEN_SETTINGS.showManualKeypad),
+    showOperatorNotes: readBool(
+      obj.showOperatorNotes,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showOperatorNotes
+    ),
+    showComponentQueue: readBool(
+      obj.showComponentQueue,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showComponentQueue
+    ),
+    showPcSwitchButton: readBool(
+      obj.showPcSwitchButton,
+      DEFAULT_TOUCHSCREEN_SETTINGS.showPcSwitchButton
+    )
   };
 }
 

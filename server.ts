@@ -741,6 +741,7 @@ app.patch('/api/system-settings', requireAuth, (req, res) => {
   const nextSettings: SystemSettings = {
     weightUnit: nextUnit,
     touchscreenSettings: nextTouchscreen,
+    ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
     updatedBy: user.name,
     updatedAt: new Date().toISOString()
   };
@@ -795,6 +796,19 @@ app.post('/api/materials', requirePerm('action:skuCreate'), (req, res) => {
       ? Math.round(Math.min(25, Math.max(0.01, rawTol)) * 100) / 100
       : 0.5;
 
+  const validPackingUnits = ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk'] as const;
+  const requestedPackUnit =
+    typeof body.packingUnit === 'string'
+      ? validPackingUnits.find((u) => u.toLowerCase() === body.packingUnit!.trim().toLowerCase())
+      : undefined;
+  const rawBagWeight = Number(body.bagWeightKg);
+  const bagWeightKg =
+    Number.isFinite(rawBagWeight) && rawBagWeight > 0
+      ? Math.round(Math.min(100000, rawBagWeight) * 1000) / 1000
+      : undefined;
+  const packingUnit = requestedPackUnit ?? (bagWeightKg ? 'Bag' : undefined);
+  const preWeighedBag = Boolean(body.preWeighedBag && bagWeightKg);
+
   const newMaterial: RawMaterial = {
     id: makeId('mat'),
     sku: skuUpper,
@@ -806,6 +820,9 @@ app.post('/api/materials', requirePerm('action:skuCreate'), (req, res) => {
     storageRequirement: body.storageRequirement || 'Dry (<55% RH)',
     defaultTolerancePct,
     activeContentPct: Math.min(100, Math.max(1, Number(body.activeContentPct) || 100)),
+    ...(packingUnit ? { packingUnit } : {}),
+    ...(bagWeightKg ? { bagWeightKg } : {}),
+    ...(preWeighedBag ? { preWeighedBag: true } : {}),
     ghsHazards: Array.isArray(body.ghsHazards) && body.ghsHazards.length > 0
       ? (body.ghsHazards as GhsHazard[])
       : ['None'],
@@ -822,11 +839,16 @@ app.post('/api/materials', requirePerm('action:skuCreate'), (req, res) => {
   };
 
   db.materials.push(newMaterial);
+  const packSummary = bagWeightKg
+    ? `, ${bagWeightKg} kg/${packingUnit ?? 'Bag'}`
+    : packingUnit === 'Bulk'
+    ? ', Bulk'
+    : '';
   recordAudit(db, {
     category: 'Data Exchange',
     entityRef: newMaterial.sku,
     action: 'Raw Material SKU Registered',
-    details: `${newMaterial.name} (${newMaterial.activeContentPct}% active, ±${defaultTolerancePct}% tol)`,
+    details: `${newMaterial.name} (${newMaterial.activeContentPct}% active, ±${defaultTolerancePct}% tol${packSummary})`,
     operator: req.authUser?.name || 'Administrator'
   });
   saveDatabase(db);
@@ -887,6 +909,35 @@ app.patch(
     if (body.ghsSafetyText !== undefined) {
       mat.ghsSafetyText = body.ghsSafetyText.trim() || undefined;
     }
+    const validPackingUnits = ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk'] as const;
+    if (body.packingUnit !== undefined) {
+      const matched =
+        typeof body.packingUnit === 'string'
+          ? validPackingUnits.find((u) => u.toLowerCase() === body.packingUnit!.trim().toLowerCase())
+          : undefined;
+      if (matched) {
+        mat.packingUnit = matched;
+      } else {
+        delete mat.packingUnit;
+      }
+    }
+    if (body.bagWeightKg !== undefined) {
+      const parsedBag = Number(body.bagWeightKg);
+      if (Number.isFinite(parsedBag) && parsedBag > 0) {
+        mat.bagWeightKg = Math.round(Math.min(100000, parsedBag) * 1000) / 1000;
+        if (!mat.packingUnit) mat.packingUnit = 'Bag';
+      } else {
+        delete mat.bagWeightKg;
+        delete mat.preWeighedBag;
+      }
+    }
+    if (body.preWeighedBag !== undefined) {
+      if (body.preWeighedBag && mat.bagWeightKg && mat.bagWeightKg > 0) {
+        mat.preWeighedBag = true;
+      } else {
+        delete mat.preWeighedBag;
+      }
+    }
 
     let syncedDraftCount = 0;
     if (body.syncDraftRecipes && mat.defaultTolerancePct !== undefined) {
@@ -905,11 +956,16 @@ app.patch(
     }
 
     const nextTol = mat.defaultTolerancePct ?? 0.5;
+    const packDesc = mat.bagWeightKg
+      ? `, Packing ${mat.bagWeightKg} kg/${mat.packingUnit ?? 'Bag'}`
+      : mat.packingUnit === 'Bulk'
+      ? ', Packing Bulk'
+      : '';
     recordAudit(db, {
       category: 'Data Exchange',
       entityRef: mat.sku,
       action: 'Raw Material Tolerance & Specs Updated',
-      details: `${mat.name}: Default tolerance ±${prevTol}% -> ±${nextTol}%${
+      details: `${mat.name}: Default tolerance ±${prevTol}% -> ±${nextTol}%${packDesc}${
         syncedDraftCount > 0 ? ` (synced to ${syncedDraftCount} draft recipe(s))` : ''
       }.`,
       operator: req.authUser?.name || 'Administrator'
@@ -1787,7 +1843,7 @@ app.post('/api/job-orders/:id/spawn-batch', requirePerm('action:jobDispatch'), (
     res.status(404).json({ error: 'Job order not found.' });
     return;
   }
-  if (jo.status === 'Completed' || jo.status === 'Cancelled') {
+  if (jo.status === 'Completed' || jo.status === 'Cancelled' || jo.status === 'On Hold') {
     res.status(400).json({ error: `Cannot spawn a batch from a ${jo.status} job order.` });
     return;
   }
@@ -1914,6 +1970,15 @@ app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), (req,
     res.status(400).json({ error: 'Status is required.' });
     return;
   }
+  if (
+    (body.status === 'On Hold' || jo.status === 'On Hold') &&
+    !hasPermission(req.authUser, 'action:jobHold')
+  ) {
+    res.status(403).json({
+      error: `Access denied for ${req.authUser?.name ?? 'current user'}. Required permission: action:jobHold.`
+    });
+    return;
+  }
 
   jo.status = body.status;
   if (body.status === 'Completed') {
@@ -1930,6 +1995,361 @@ app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), (req,
 
   saveDatabase(db);
   res.json(jo);
+});
+
+// Place a Job Order On Hold (before or during weighing) or release Hold to resume
+app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), (req, res) => {
+  const { id } = req.params;
+  const body = req.body as {
+    action?: 'hold' | 'resume';
+    reason?: string;
+    operator?: string;
+  };
+  const action = body.action === 'resume' ? 'resume' : 'hold';
+  const rawReason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 350) : '';
+
+  const db = loadDatabase();
+  const jo = db.jobOrders.find((j) => j.id === id);
+  if (!jo) {
+    res.status(404).json({ error: 'Job order not found.' });
+    return;
+  }
+  if (jo.status === 'Completed' || jo.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot ${action} a ${jo.status} job order.` });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const op = body.operator?.trim() || req.authUser?.name || jo.supervisor;
+  const linkedActiveBatches = db.batches.filter(
+    (b) => b.jobOrderId === jo.id && (b.status === 'In Progress' || b.status === 'Planned')
+  );
+  const affectedBatchIds: string[] = [];
+
+  if (action === 'hold') {
+    if (jo.status === 'On Hold') {
+      res.json({ jobOrder: jo, affectedBatchIds });
+      return;
+    }
+    const prevStatus =
+      jo.status === 'Open' || jo.status === 'In Production' || jo.status === 'QA Hold'
+        ? jo.status
+        : linkedActiveBatches.length > 0
+        ? 'In Production'
+        : 'Open';
+    const holdReason = rawReason || 'Urgent hold requested from PC App.';
+
+    jo.previousStatus = prevStatus;
+    jo.status = 'On Hold';
+    jo.heldAt = nowIso;
+    jo.heldBy = op;
+    jo.holdReason = holdReason;
+
+    for (const batch of linkedActiveBatches) {
+      batch.paused = true;
+      batch.pausedAt = nowIso;
+      batch.pausedBy = `${op} (Job Hold)`;
+      affectedBatchIds.push(batch.id);
+    }
+
+    appendJobEvent(db, jo.id, {
+      batchNumber: linkedActiveBatches[0]?.batchNumber ?? '—',
+      phase: 'Job Dispatch',
+      action: 'Job Order Placed On Hold',
+      details: `Paused from ${prevStatus} by ${op}. Reason: ${holdReason}${
+        affectedBatchIds.length > 0
+          ? ` (${affectedBatchIds.length} active batch${affectedBatchIds.length === 1 ? '' : 'es'} paused.)`
+          : ''
+      }`.slice(0, 580),
+      operator: op,
+      status: 'Deviation'
+    });
+
+    recordAudit(db, {
+      category: 'Production Step',
+      entityRef: jo.jobNumber,
+      action: 'Job Order Placed On Hold',
+      details: `Placed ${jo.jobNumber} On Hold from ${prevStatus}. Reason: ${holdReason}${
+        affectedBatchIds.length > 0 ? ` Paused batches: ${linkedActiveBatches.map((b) => b.batchNumber).join(', ')}.` : ''
+      }`,
+      operator: op
+    });
+  } else {
+    if (jo.status !== 'On Hold') {
+      res.status(400).json({ error: `Job order ${jo.jobNumber} is not currently On Hold.` });
+      return;
+    }
+    const hasNonCancelledBatch = db.batches.some(
+      (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+    );
+    const restoredStatus: JobOrderStatus =
+      jo.previousStatus === 'Open' ||
+      jo.previousStatus === 'In Production' ||
+      jo.previousStatus === 'QA Hold'
+        ? jo.previousStatus
+        : hasNonCancelledBatch
+        ? 'In Production'
+        : 'Open';
+
+    jo.status = restoredStatus;
+    delete jo.heldAt;
+    delete jo.heldBy;
+    delete jo.holdReason;
+    delete jo.previousStatus;
+
+    for (const batch of linkedActiveBatches) {
+      if (batch.paused && (!batch.pausedBy || batch.pausedBy.includes('(Job Hold)'))) {
+        batch.paused = false;
+        delete batch.pausedAt;
+        delete batch.pausedBy;
+        affectedBatchIds.push(batch.id);
+      }
+    }
+
+    const resumeNote = rawReason ? ` Note: ${rawReason}` : '';
+    appendJobEvent(db, jo.id, {
+      batchNumber: linkedActiveBatches[0]?.batchNumber ?? '—',
+      phase: 'Job Dispatch',
+      action: 'Job Order Hold Released / Resumed',
+      details: `Restored ${jo.jobNumber} to ${restoredStatus} by ${op}.${resumeNote}${
+        affectedBatchIds.length > 0
+          ? ` Resumed ${affectedBatchIds.length} batch${affectedBatchIds.length === 1 ? '' : 'es'}.`
+          : ''
+      }`.slice(0, 580),
+      operator: op,
+      status: 'Completed'
+    });
+
+    recordAudit(db, {
+      category: 'Production Step',
+      entityRef: jo.jobNumber,
+      action: 'Job Order Hold Released',
+      details: `Released hold on ${jo.jobNumber} -> ${restoredStatus}.${resumeNote}`,
+      operator: op
+    });
+  }
+
+  saveDatabase(db);
+  res.json({ jobOrder: jo, affectedBatchIds });
+});
+
+function verifyFinishJobOrderAuth(
+  db: ReturnType<typeof loadDatabase>,
+  reqUser: WorkstationUser | undefined,
+  body: { authUserId?: string; authPassword?: string; requireAuthPassword?: boolean }
+): { ok: true; authorizer?: WorkstationUser } | { ok: false; status: number; error: string } {
+  const mustVerify = body.requireAuthPassword === true || body.authPassword !== undefined;
+  if (!mustVerify) {
+    return { ok: true };
+  }
+
+  const authPassword = typeof body.authPassword === 'string' ? body.authPassword.trim() : '';
+  if (!authPassword) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Password / PIN is required to finish and fulfill this job order.'
+    };
+  }
+
+  const authUserId = typeof body.authUserId === 'string' ? body.authUserId.trim() : '';
+  const authorizer = authUserId
+    ? db.users.find((u) => u.id === authUserId)
+    : reqUser
+    ? db.users.find((u) => u.id === reqUser.id)
+    : undefined;
+
+  if (!authorizer) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Authorizing user not found.'
+    };
+  }
+
+  const canAuthorize =
+    hasPermission(authorizer, 'action:weigh') || hasPermission(authorizer, 'action:jobDispatch');
+  if (!canAuthorize) {
+    return {
+      ok: false,
+      status: 403,
+      error: `${authorizer.name} (${authorizer.role}) does not have permission to finish this job order.`
+    };
+  }
+
+  let passwordValid = false;
+  if (authorizer.role === 'Administrator' && isEnvAdminConfigured()) {
+    passwordValid = verifyEnvAdminPasscode(authPassword);
+  } else if (authorizer.pinHash) {
+    passwordValid = verifyPin(authPassword, authorizer.pinHash);
+  } else {
+    return {
+      ok: false,
+      status: 403,
+      error: `No password/PIN configured for ${authorizer.name}. Select an authorized user with a PIN or ask an Administrator to set one.`
+    };
+  }
+
+  if (!passwordValid) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Invalid password / PIN. Action was not processed.'
+    };
+  }
+
+  return { ok: true, authorizer };
+}
+
+function getJobOrderHoldError(
+  db: ReturnType<typeof loadDatabase>,
+  jobOrderId: string | undefined
+): string | null {
+  if (!jobOrderId) return null;
+  const jo = db.jobOrders.find((j) => j.id === jobOrderId);
+  if (!jo || jo.status !== 'On Hold') return null;
+  const reasonSuffix = jo.holdReason ? ` Reason: ${jo.holdReason}` : '';
+  return `Job Order ${jo.jobNumber} is currently On Hold${jo.heldBy ? ` (by ${jo.heldBy})` : ''}.${reasonSuffix} Release the hold from the PC App before continuing.`;
+}
+
+function findNextActiveBatch(
+  db: ReturnType<typeof loadDatabase>,
+  opts: { excludeBatchId?: string; excludeJobOrderId?: string; onlyJobOrderId?: string }
+) {
+  return db.batches.find((b) => {
+    if (opts.excludeBatchId && b.id === opts.excludeBatchId) return false;
+    if (opts.onlyJobOrderId && b.jobOrderId !== opts.onlyJobOrderId) return false;
+    if (opts.excludeJobOrderId && b.jobOrderId === opts.excludeJobOrderId) return false;
+    if (b.status !== 'In Progress' && b.status !== 'Planned') return false;
+    if (b.jobOrderId) {
+      const jo = db.jobOrders.find((j) => j.id === b.jobOrderId);
+      if (jo && (jo.status === 'Completed' || jo.status === 'Cancelled' || jo.status === 'On Hold')) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+// Fulfill / Finish a Job Order once its active batches are weighed (QA Review / Released)
+app.post('/api/job-orders/:id/fulfill', requireAuth, (req, res) => {
+  const user = req.authUser;
+  if (!user || (!hasPermission(user, 'action:weigh') && !hasPermission(user, 'action:jobDispatch'))) {
+    res.status(403).json({
+      error: `Access denied for ${user?.name ?? 'current user'} (${user?.role ?? 'Unknown'}). Required permission: action:weigh or action:jobDispatch.`
+    });
+    return;
+  }
+
+  const { id } = req.params;
+  const body = req.body as {
+    operator?: string;
+    notes?: string;
+    allowPartial?: boolean;
+    authUserId?: string;
+    authPassword?: string;
+    requireAuthPassword?: boolean;
+  };
+  const db = loadDatabase();
+  const jo = db.jobOrders.find((j) => j.id === id);
+  if (!jo) {
+    res.status(404).json({ error: 'Job order not found.' });
+    return;
+  }
+  if (jo.status === 'Cancelled') {
+    res.status(400).json({ error: 'Cannot fulfill a cancelled job order.' });
+    return;
+  }
+  if (jo.status === 'On Hold') {
+    res.status(400).json({
+      error: getJobOrderHoldError(db, jo.id) ?? 'Cannot fulfill a job order that is On Hold.'
+    });
+    return;
+  }
+
+  const authCheck = verifyFinishJobOrderAuth(db, user, body);
+  if (!authCheck.ok) {
+    res.status(authCheck.status).json({ error: authCheck.error });
+    return;
+  }
+
+  if (jo.status === 'Completed') {
+    const nextBatch = findNextActiveBatch(db, { excludeJobOrderId: jo.id });
+    const nextJobOrder = db.jobOrders.find(
+      (j) => j.id !== jo.id && (j.status === 'Open' || j.status === 'In Production')
+    );
+    res.json({
+      jobOrder: jo,
+      nextBatchId: nextBatch?.id ?? null,
+      nextJobOrderId: nextJobOrder?.id ?? null
+    });
+    return;
+  }
+
+  const joBatches = db.batches.filter(
+    (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+  );
+  if (joBatches.length === 0) {
+    res.status(400).json({ error: 'No production batches found for this job order.' });
+    return;
+  }
+  const unfinishedBatches = joBatches.filter(
+    (b) => b.status === 'In Progress' || b.status === 'Planned'
+  );
+  if (unfinishedBatches.length > 0 && !body.allowPartial) {
+    res.status(400).json({
+      error: `Finish weighing remaining batch(es) first: ${unfinishedBatches.map((b) => b.batchNumber).join(', ')}.`
+    });
+    return;
+  }
+  const rejectedBatches = joBatches.filter((b) => b.status === 'Rejected');
+  if (rejectedBatches.length > 0 && !body.allowPartial) {
+    res.status(400).json({
+      error: `Cannot fulfill job order with rejected batch(es): ${rejectedBatches.map((b) => b.batchNumber).join(', ')}.`
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const op = body.operator?.trim() || user.name || jo.supervisor;
+  const authNote = authCheck.authorizer
+    ? ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`
+    : '';
+  jo.status = 'Completed';
+  jo.completedAt = nowIso;
+
+  appendJobEvent(db, jo.id, {
+    batchNumber: joBatches[joBatches.length - 1]?.batchNumber ?? '—',
+    phase: 'Job Dispatch',
+    action: 'Job Order Fulfilled & Finished',
+    details: `${
+      body.notes?.trim() ||
+      `Job order ${jo.jobNumber} fulfilled by ${op} (${joBatches.length} batch${joBatches.length === 1 ? '' : 'es'} completed).`
+    }${authNote}`,
+    operator: op,
+    status: 'Completed'
+  });
+
+  recordAudit(db, {
+    category: 'Production Step',
+    entityRef: jo.jobNumber,
+    action: 'Job Order Fulfilled & Finished',
+    details: `Marked ${jo.jobNumber} Completed (${joBatches.length} batch${joBatches.length === 1 ? '' : 'es'} finished).${authNote}`,
+    operator: op
+  });
+
+  saveDatabase(db);
+
+  const nextBatch = findNextActiveBatch(db, { excludeJobOrderId: jo.id });
+  const nextJobOrder = db.jobOrders.find(
+    (j) => j.id !== jo.id && (j.status === 'Open' || j.status === 'In Production')
+  );
+
+  res.json({
+    jobOrder: jo,
+    nextBatchId: nextBatch?.id ?? null,
+    nextJobOrderId: nextJobOrder?.id ?? null
+  });
 });
 
 // Start / Plan a new production batch with FEFO lot allocation & inventory reservation
@@ -2125,6 +2545,11 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   }
   if (batch.status !== 'In Progress' && batch.status !== 'Planned') {
     res.status(400).json({ error: 'Weigh-out can only be modified on Planned or In Progress batches.' });
+    return;
+  }
+  const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+  if (joHoldError) {
+    res.status(400).json({ error: joHoldError });
     return;
   }
   if (batch.paused) {
@@ -2422,6 +2847,11 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
   }
   if (batch.status !== 'In Progress' && batch.status !== 'Planned') {
     res.status(400).json({ error: 'Partial weighing only permitted on active batches.' });
+    return;
+  }
+  const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+  if (joHoldError) {
+    res.status(400).json({ error: joHoldError });
     return;
   }
   if (batch.paused) {
@@ -2864,6 +3294,13 @@ app.patch('/api/batches/:id/pause', requirePerm('action:weigh'), (req, res) => {
   }
 
   const nextPaused = typeof body.paused === 'boolean' ? body.paused : !batch.paused;
+  if (!nextPaused) {
+    const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+    if (joHoldError) {
+      res.status(400).json({ error: joHoldError });
+      return;
+    }
+  }
   const op = body.operator?.trim() || batch.leadOperator;
   const nowIso = new Date().toISOString();
 
@@ -2907,6 +3344,11 @@ app.patch('/api/batches/:id/picking', requirePerm('action:weigh'), (req, res) =>
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
     res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+  if (joHoldError) {
+    res.status(400).json({ error: joHoldError });
     return;
   }
 
@@ -2976,6 +3418,11 @@ app.patch('/api/batches/:id/collation', requirePerm('action:weigh'), (req, res) 
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
     res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+  if (joHoldError) {
+    res.status(400).json({ error: joHoldError });
     return;
   }
 
@@ -3157,9 +3604,18 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
 });
 
 // Complete batch execution: deduct inventory, release reservations, log StockMovements, move to QA Review
+// Optionally fulfill the linked Job Order when all its active batches are finished
 app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) => {
   const { id } = req.params;
-  const body = req.body as { actualYieldKg?: number; operator?: string };
+  const body = req.body as {
+    actualYieldKg?: number;
+    operator?: string;
+    fulfillJobOrder?: boolean;
+    notes?: string;
+    authUserId?: string;
+    authPassword?: string;
+    requireAuthPassword?: boolean;
+  };
 
   const db = loadDatabase();
   const batch = db.batches.find((b) => b.id === id);
@@ -3171,6 +3627,11 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
     res.status(400).json({ error: `Batch is already ${batch.status}.` });
     return;
   }
+  const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
+  if (joHoldError) {
+    res.status(400).json({ error: joHoldError });
+    return;
+  }
 
   const allVerified = batch.allocations.every((a) => a.lotsUsed.every((l) => l.verified));
   if (!allVerified) {
@@ -3180,15 +3641,43 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
     return;
   }
 
-  const actualYieldKg = roundKg(Number(body.actualYieldKg));
+  const weighedSumKg = roundKg(
+    batch.allocations.reduce(
+      (sum, alloc) =>
+        sum +
+        alloc.lotsUsed.reduce(
+          (lotSum, entry) => lotSum + (entry.actualWeighedKg ?? entry.allocatedKg),
+          0
+        ),
+      0
+    )
+  );
+  const rawYield =
+    body.actualYieldKg !== undefined && Number.isFinite(Number(body.actualYieldKg)) && Number(body.actualYieldKg) > 0
+      ? Number(body.actualYieldKg)
+      : weighedSumKg > 0
+      ? weighedSumKg
+      : batch.targetBatchSizeKg;
+  const actualYieldKg = roundKg(rawYield);
   if (!Number.isFinite(actualYieldKg) || actualYieldKg <= 0) {
     res.status(400).json({ error: 'Actual yield weight must be greater than 0 kg.' });
     return;
   }
 
+  // Verify password/PIN authorization strictly before deducting inventory or mutating state
+  const authCheck = verifyFinishJobOrderAuth(db, req.authUser, body);
+  if (!authCheck.ok) {
+    res.status(authCheck.status).json({ error: authCheck.error });
+    return;
+  }
+  const authNote = authCheck.authorizer
+    ? ` Authorized by ${authCheck.authorizer.name} (${authCheck.authorizer.role}).`
+    : '';
+
   const recipe = db.recipes.find((r) => r.id === batch.recipeId);
   const shelfLifeDays = recipe?.shelfLifeDays ?? 180;
-  const op = body.operator?.trim() || batch.leadOperator;
+  const op = body.operator?.trim() || req.authUser?.name || batch.leadOperator;
+  const nowIso = new Date().toISOString();
 
   // Deduct actual weighed quantities from lots and clear reservations
   for (const alloc of batch.allocations) {
@@ -3219,7 +3708,7 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
   batch.yieldVariancePct =
     Math.round((((actualYieldKg - batch.targetBatchSizeKg) / batch.targetBatchSizeKg) * 100) * 100) /
     100;
-  batch.completedAt = new Date().toISOString();
+  batch.completedAt = nowIso;
   batch.expiryDate = addDaysIso(batch.plannedDate, shelfLifeDays);
   batch.status = 'QA Review';
 
@@ -3235,7 +3724,7 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
     batchNumber: batch.batchNumber,
     phase: 'Packaging & Yield',
     action: 'Batch Completed & Inventory Deducted',
-    details: `Yield ${actualYieldKg.toFixed(2)} kg (${batch.yieldVariancePct.toFixed(2)}%); submitted ${batch.finishedLotCode} to QA Review.`,
+    details: `Yield ${actualYieldKg.toFixed(2)} kg (${batch.yieldVariancePct.toFixed(2)}%); submitted ${batch.finishedLotCode} to QA Review.${authNote}`,
     operator: op,
     status: 'Completed'
   });
@@ -3244,12 +3733,64 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), (req, res) =>
     category: 'Production Step',
     entityRef: batch.batchNumber,
     action: 'Batch Completed & Stock Deducted',
-    details: `Net yield ${actualYieldKg.toFixed(2)} kg (${batch.yieldVariancePct.toFixed(2)}%); ${batch.finishedLotCode} moved to QA Review.`,
+    details: `Net yield ${actualYieldKg.toFixed(2)} kg (${batch.yieldVariancePct.toFixed(2)}%); ${batch.finishedLotCode} moved to QA Review.${authNote}`,
     operator: op
   });
 
+  let jobOrderFulfilled = false;
+  if (body.fulfillJobOrder && batch.jobOrderId) {
+    const jo = db.jobOrders.find((j) => j.id === batch.jobOrderId);
+    if (jo && jo.status !== 'Cancelled' && jo.status !== 'Completed') {
+      const joBatches = db.batches.filter(
+        (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
+      );
+      const allBatchesDone =
+        joBatches.length > 0 &&
+        joBatches.every((b) => b.status === 'QA Review' || b.status === 'Released');
+      if (allBatchesDone) {
+        jo.status = 'Completed';
+        jo.completedAt = nowIso;
+        jobOrderFulfilled = true;
+        appendJobEvent(db, jo.id, {
+          batchNumber: batch.batchNumber,
+          phase: 'Job Dispatch',
+          action: 'Job Order Fulfilled & Finished',
+          details: `${
+            body.notes?.trim() ||
+            `Job order ${jo.jobNumber} fulfilled by ${op} after finishing ${batch.batchNumber}.`
+          }${authNote}`,
+          operator: op,
+          status: 'Completed'
+        });
+        recordAudit(db, {
+          category: 'Production Step',
+          entityRef: jo.jobNumber,
+          action: 'Job Order Fulfilled & Finished',
+          details: `Marked ${jo.jobNumber} Completed after finishing ${batch.batchNumber}.${authNote}`,
+          operator: op
+        });
+      }
+    }
+  }
+
   saveDatabase(db);
-  res.json(batch);
+
+  const sameJoNext = batch.jobOrderId
+    ? findNextActiveBatch(db, {
+        excludeBatchId: batch.id,
+        onlyJobOrderId: batch.jobOrderId
+      })
+    : undefined;
+  const otherJoNext = findNextActiveBatch(db, {
+    excludeBatchId: batch.id,
+    excludeJobOrderId: batch.jobOrderId
+  });
+
+  res.json({
+    ...batch,
+    jobOrderFulfilled,
+    nextBatchId: sameJoNext?.id ?? otherJoNext?.id ?? null
+  });
 });
 
 // QA Release or Reject a completed batch
@@ -3929,6 +4470,17 @@ app.post('/api/import', (req, res) => {
           (s) => s.toLowerCase() === String(row.storageRequirement || '').trim().toLowerCase()
         ) ?? 'Dry (<55% RH)';
 
+      const validPackUnits = ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk'] as const;
+      const matchedPackUnit = validPackUnits.find(
+        (u) => u.toLowerCase() === String(row.packingUnit || '').trim().toLowerCase()
+      );
+      const rawPackKg = Number(row.bagWeightKg);
+      const bagWeightKg =
+        Number.isFinite(rawPackKg) && rawPackKg > 0
+          ? Math.round(Math.min(100000, rawPackKg) * 1000) / 1000
+          : undefined;
+      const packingUnit = matchedPackUnit ?? (bagWeightKg ? 'Bag' : undefined);
+
       db.materials.push({
         id: makeId('mat'),
         sku,
@@ -3940,6 +4492,8 @@ app.post('/api/import', (req, res) => {
         storageRequirement: matchedStorage,
         defaultTolerancePct,
         activeContentPct: Math.min(100, Math.max(1, Number(row.activeContentPct) || 100)),
+        ...(packingUnit ? { packingUnit } : {}),
+        ...(bagWeightKg ? { bagWeightKg } : {}),
         ghsHazards:
           Array.isArray(row.ghsHazards) && row.ghsHazards.length > 0
             ? (row.ghsHazards as GhsHazard[])

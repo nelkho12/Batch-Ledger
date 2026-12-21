@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Download, Play, Plus, Printer } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Download, PauseCircle, Play, PlayCircle, Plus, Printer, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   JobOrder,
@@ -38,6 +38,7 @@ export function JobOrdersView({
 }: JobOrdersViewProps) {
   const weightUnit = db.systemSettings?.weightUnit ?? 'kg';
   const canDispatch = hasPermission(activeUser, 'action:jobDispatch');
+  const canHoldJobOrder = hasPermission(activeUser, 'action:jobHold');
   const [selectedId, setSelectedId] = useState<string>(
     initialSelectedId ?? db.jobOrders[0]?.id ?? ''
   );
@@ -82,6 +83,10 @@ export function JobOrdersView({
   const [spawnPreOp, setSpawnPreOp] = useState(true);
   const [spawnAllergenClean, setSpawnAllergenClean] = useState(true);
   const [spawnError, setSpawnError] = useState<string | null>(null);
+
+  const [showHoldModal, setShowHoldModal] = useState(false);
+  const [holdReason, setHoldReason] = useState('');
+  const [holdError, setHoldError] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialSelectedId) {
@@ -324,14 +329,61 @@ export function JobOrdersView({
     setActionError(null);
     setSaving(true);
     try {
-      await api.updateJobOrderStatus(selectedJo.id, {
-        status: 'Completed',
+      const result = await api.fulfillJobOrder(selectedJo.id, {
         operator: activeUser.name,
-        notes: 'Production job order closed after batch verification.'
+        notes: 'Production job order fulfilled and finished after batch weighing verification.'
+      });
+      await onRefresh();
+      if (result.nextJobOrderId) {
+        setSelectedId(result.nextJobOrderId);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to fulfill job order.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openHoldModal = () => {
+    setHoldReason('');
+    setHoldError(null);
+    setShowHoldModal(true);
+  };
+
+  const handleHoldJobOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedJo) return;
+    setHoldError(null);
+    setActionError(null);
+    setSaving(true);
+    try {
+      await api.holdJobOrder(selectedJo.id, {
+        action: 'hold',
+        reason: holdReason.trim() || undefined,
+        operator: activeUser.name
+      });
+      await onRefresh();
+      setShowHoldModal(false);
+      setHoldReason('');
+    } catch (err) {
+      setHoldError(err instanceof Error ? err.message : 'Failed to place job order on hold.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResumeJobOrder = async () => {
+    if (!selectedJo) return;
+    setActionError(null);
+    setSaving(true);
+    try {
+      await api.holdJobOrder(selectedJo.id, {
+        action: 'resume',
+        operator: activeUser.name
       });
       await onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update job order.');
+      setActionError(err instanceof Error ? err.message : 'Failed to resume job order.');
     } finally {
       setSaving(false);
     }
@@ -385,7 +437,7 @@ export function JobOrdersView({
           </div>
 
           <div className="p-2.5 border-b border-slate-200 flex flex-wrap gap-1.5 bg-slate-50">
-            {(['All', 'Open', 'In Production', 'Completed'] as const).map((st) => (
+            {(['All', 'Open', 'In Production', 'On Hold', 'Completed'] as const).map((st) => (
               <button
                 key={st}
                 type="button"
@@ -414,14 +466,18 @@ export function JobOrdersView({
                     type="button"
                     onClick={() => setSelectedId(jo.id)}
                     className={`touch-key w-full text-left p-4 transition-colors ${
-                      active ? 'bg-blue-50' : 'hover:bg-slate-50'
+                      jo.status === 'In Production'
+                        ? 'blink-in-production'
+                        : active
+                        ? 'bg-blue-50'
+                        : 'hover:bg-slate-50'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-xs font-semibold text-[#0047B3]">
                         {jo.jobNumber}
                       </span>
-                      <StatusLabel status={jo.status} />
+                      <StatusLabel status={jo.status} textClassName="text-sm" />
                     </div>
                     <div className="mt-1 text-sm font-semibold text-slate-900">{jo.recipeName}</div>
                     <div className="mt-1 text-xs text-slate-600 truncate">
@@ -499,9 +555,42 @@ export function JobOrdersView({
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print</span>
                 </button>
+                {(selectedJo.status === 'Open' || selectedJo.status === 'In Production') && (
+                  <button
+                    type="button"
+                    disabled={saving || !canHoldJobOrder}
+                    onClick={openHoldModal}
+                    title={
+                      canHoldJobOrder
+                        ? 'Place this job order on urgent hold before or during weighing'
+                        : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
+                    }
+                    className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <PauseCircle className="w-3.5 h-3.5" />
+                    <span>Hold Job Order</span>
+                  </button>
+                )}
+                {selectedJo.status === 'On Hold' && (
+                  <button
+                    type="button"
+                    disabled={saving || !canHoldJobOrder}
+                    onClick={() => void handleResumeJobOrder()}
+                    title={
+                      canHoldJobOrder
+                        ? 'Release hold and resume this job order'
+                        : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
+                    }
+                    className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <PlayCircle className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Resuming...' : 'Resume Job Order'}</span>
+                  </button>
+                )}
                 {canDispatch &&
                   selectedJo.status !== 'Completed' &&
-                  selectedJo.status !== 'Cancelled' && (
+                  selectedJo.status !== 'Cancelled' &&
+                  selectedJo.status !== 'On Hold' && (
                     <button
                       type="button"
                       onClick={openSpawnModal}
@@ -517,13 +606,46 @@ export function JobOrdersView({
                   )}
                 {!canDispatch &&
                   selectedJo.status !== 'Completed' &&
-                  selectedJo.status !== 'Cancelled' && (
+                  selectedJo.status !== 'Cancelled' &&
+                  selectedJo.status !== 'On Hold' && (
                     <span className="px-3 py-2 text-xs text-slate-600 border border-slate-300 bg-white rounded">
                       Dispatch: Supervisor / Admin only
                     </span>
                   )}
               </div>
             </div>
+
+            {selectedJo.status === 'On Hold' && (
+              <div className="px-6 py-4 bg-red-50 border-y border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-red-950">
+                  <PauseCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-display font-bold text-red-800">
+                      JOB ORDER ON HOLD — Batch Dispatch &amp; Weighing Paused
+                    </div>
+                    <div className="text-red-900">
+                      {selectedJo.holdReason
+                        ? `Reason: ${selectedJo.holdReason}`
+                        : 'Paused for urgent hold — operator weighing is locked until resumed.'}
+                    </div>
+                    <div className="font-mono text-[11px] text-red-700">
+                      {selectedJo.heldBy ? `Held by ${selectedJo.heldBy}` : 'On Hold'}
+                      {selectedJo.heldAt
+                        ? ` · ${selectedJo.heldAt.slice(0, 19).replace('T', ' ')}`
+                        : ''}
+                      {selectedJo.previousStatus
+                        ? ` · Previous status: ${selectedJo.previousStatus}`
+                        : ''}
+                    </div>
+                  </div>
+                </div>
+                {!canHoldJobOrder && (
+                  <span className="px-3 py-1.5 text-[11px] font-medium text-red-800 bg-white border border-red-300 rounded shrink-0">
+                    Hold release requires Hold / Resume Job Orders access in Users &amp; Access.
+                  </span>
+                )}
+              </div>
+            )}
 
             {actionError && (
               <div className="px-6 py-3 bg-red-50 text-xs text-red-800">{actionError}</div>
@@ -586,18 +708,24 @@ export function JobOrdersView({
                   </p>
                 </div>
                 {canDispatch &&
-                  selectedJo.status === 'In Production' &&
-                  remainingToBatchKg === 0 &&
+                  selectedJo.status !== 'Completed' &&
+                  selectedJo.status !== 'Cancelled' &&
+                  selectedJo.status !== 'On Hold' &&
                   activeLinkedBatches.length > 0 &&
-                  activeLinkedBatches.every((b) => b.status === 'Released') && (
+                  activeLinkedBatches.every(
+                    (b) => b.status === 'QA Review' || b.status === 'Released'
+                  ) && (
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={handleCompleteJobOrder}
-                      className="no-print touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded whitespace-nowrap"
+                      onClick={() => void handleCompleteJobOrder()}
+                      className="no-print touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded whitespace-nowrap disabled:opacity-50"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Mark Job Order Completed</span>
+                      <span>
+                        {saving ? 'Finishing...' : 'Finish & Fulfill Job Order'}
+                      </span>
+                      <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   )}
               </div>
@@ -1096,6 +1224,113 @@ export function JobOrdersView({
                 >
                   <Play className="w-3.5 h-3.5" />
                   <span>{saving ? 'Dispatching...' : 'Reserve FEFO Lots & Start Batch'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Hold Job Order Modal */}
+      {showHoldModal && selectedJo && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="hold-jo-title"
+        >
+          <div className="bg-white border border-slate-300 rounded-lg max-w-md w-full shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-red-700 border-b border-red-800 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <PauseCircle className="w-4 h-4 shrink-0" />
+                <h2 id="hold-jo-title" className="text-sm font-display font-bold truncate">
+                  Place Job Order On Hold
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setShowHoldModal(false)}
+                aria-label="Close hold job order dialog"
+                className="p-1 text-red-100 hover:text-white rounded disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleHoldJobOrder} className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-red-50 border border-red-200 rounded text-red-950 space-y-1">
+                <div className="font-mono font-bold text-red-800">{selectedJo.jobNumber}</div>
+                <div className="font-semibold text-slate-900">{selectedJo.recipeName}</div>
+                <div className="text-red-800">
+                  Holding pauses all active weighing batches for this job order immediately (both before and during weighing) and locks them on the Touchscreen until resumed.
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-semibold text-slate-700">Quick Reason</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Urgent line pause',
+                    'Material quality check',
+                    'Customer order change',
+                    'Equipment issue'
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setHoldReason(preset)}
+                      className={`px-2.5 py-1.5 rounded border text-xs font-medium transition-colors ${
+                        holdReason === preset
+                          ? 'bg-red-700 border-red-800 text-white'
+                          : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-red-50 hover:border-red-300'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="hold-jo-reason"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Hold Reason / Instructions
+                </label>
+                <input
+                  id="hold-jo-reason"
+                  type="text"
+                  maxLength={350}
+                  value={holdReason}
+                  onChange={(e) => setHoldReason(e.target.value)}
+                  placeholder="Enter reason for pausing this job order..."
+                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-red-600"
+                />
+              </div>
+
+              {holdError && (
+                <div className="p-2.5 border border-red-300 bg-red-50 text-red-800 rounded font-medium">
+                  {holdError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setShowHoldModal(false)}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded disabled:opacity-40"
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  <span>{saving ? 'Placing on Hold...' : 'Confirm Hold'}</span>
                 </button>
               </div>
             </form>

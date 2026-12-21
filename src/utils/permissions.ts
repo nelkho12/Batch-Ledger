@@ -48,6 +48,12 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
     description: 'Schedule production job orders, spawn batches, and submit formulas to QA.'
   },
   {
+    key: 'action:jobHold',
+    group: 'Production & Weighing',
+    label: 'Hold / Resume Job Orders',
+    description: 'Place job orders on urgent hold before or during weighing, and release holds to resume.'
+  },
+  {
     key: 'action:recipeEdit',
     group: 'Formulations & Recipes',
     label: 'Create, Edit & Revise Recipes',
@@ -159,6 +165,7 @@ export const ROLE_LEVELS: Record<UserGroupRole, RoleLevelInfo> = {
       'action:batchManage',
       'action:overdoseRecalc',
       'action:jobDispatch',
+      'action:jobHold',
       'action:receiveLot',
       'action:calibrateScale'
     ],
@@ -209,6 +216,7 @@ export const ROLE_LEVELS: Record<UserGroupRole, RoleLevelInfo> = {
       'action:batchManage',
       'action:overdoseRecalc',
       'action:jobDispatch',
+      'action:jobHold',
       'action:recipeEdit',
       'action:recipeApprove',
       'action:receiveLot',
@@ -295,6 +303,7 @@ const PC_CONTROL_PERMS: PermissionKey[] = [
   'action:recipeEdit',
   'action:recipeApprove',
   'action:jobDispatch',
+  'action:jobHold',
   'action:batchManage',
   'action:lotQa',
   'action:skuCreate',

@@ -4,13 +4,21 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Delete,
+  Eye,
+  EyeOff,
   FileText,
+  KeyRound,
+  Lock,
   PackageCheck,
+  PauseCircle,
   Play,
   Plus,
   Printer,
   Scale,
   Tablet,
+  Unlock,
+  X,
   XCircle
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -30,7 +38,6 @@ import {
 } from '../utils/calculations';
 import { hasPermission } from '../utils/permissions';
 import { LabelPrintModal, type PrintableLabelData } from './LabelPrintModal';
-import { ScaleWeightIndicator } from './ScaleWeightIndicator';
 import { StatusLabel } from './StatusLabel';
 import { WeighingTerminal } from './WeighingTerminal';
 
@@ -41,6 +48,7 @@ interface BatchingViewProps {
   touchSettings?: TouchscreenUiSettings;
   onRequestSwitchUser: (badgeBarcode: string) => void;
   initialSelectedBatchId?: string | null;
+  onClearInitialBatch?: () => void;
   newBatchPreset?: { recipeId: string; batchSizeKg: number } | null;
   onClearPreset: () => void;
   onRefresh: () => Promise<void>;
@@ -58,6 +66,7 @@ export function BatchingView({
   touchSettings,
   onRequestSwitchUser,
   initialSelectedBatchId,
+  onClearInitialBatch,
   newBatchPreset,
   onClearPreset,
   onRefresh,
@@ -68,6 +77,7 @@ export function BatchingView({
   const weightUnit: WeightDisplayUnit = db.systemSettings?.weightUnit ?? 'kg';
   const isTouchscreen = interfaceMode === 'touchscreen';
   const canBatchManage = hasPermission(activeUser, 'action:batchManage');
+  const canJobDispatch = hasPermission(activeUser, 'action:jobDispatch');
   const canWeigh = hasPermission(activeUser, 'action:weigh');
   const defaultActiveBatch =
     db.batches.find((b) => b.status === 'In Progress' || b.status === 'Planned') ??
@@ -78,6 +88,7 @@ export function BatchingView({
   );
   const [statusFilter, setStatusFilter] = useState<'Active' | 'Released' | 'All'>('Active');
   const [actionError, setActionError] = useState<string | null>(null);
+  const [finishNotice, setFinishNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [extraBatches, setExtraBatches] = useState<BatchRun[]>([]);
   const [batchesHasMore, setBatchesHasMore] = useState<boolean>(
@@ -91,6 +102,13 @@ export function BatchingView({
   const [execTab, setExecTab] = useState<ExecStepTab>('terminal');
   const [standaloneScaleMode, setStandaloneScaleMode] = useState(false);
   const [printLabel, setPrintLabel] = useState<PrintableLabelData | null>(null);
+
+  // Touchscreen Finish Job Order Password Authorization Modal
+  const [finishAuthModalOpen, setFinishAuthModalOpen] = useState(false);
+  const [finishAuthUserId, setFinishAuthUserId] = useState('');
+  const [finishAuthPassword, setFinishAuthPassword] = useState('');
+  const [finishAuthShowPassword, setFinishAuthShowPassword] = useState(false);
+  const [finishAuthError, setFinishAuthError] = useState<string | null>(null);
 
   // Start Batch Modal
   const [showNewModal, setShowNewModal] = useState(false);
@@ -120,8 +138,9 @@ export function BatchingView({
         }
         setExecTab('terminal');
       }
+      onClearInitialBatch?.();
     }
-  }, [initialSelectedBatchId, db.batches]);
+  }, [initialSelectedBatchId, db.batches, onClearInitialBatch]);
 
   useEffect(() => {
     setNewOperator(activeUser.name);
@@ -172,18 +191,24 @@ export function BatchingView({
 
   const filteredBatches = useMemo(() => {
     if (isTouchscreen || statusFilter === 'Active') {
-      return allBatches.filter(
-        (b) => b.status === 'In Progress' || b.status === 'Planned' || b.status === 'QA Review'
-      );
+      return allBatches.filter((b) => {
+        if (b.status === 'In Progress' || b.status === 'Planned') return true;
+        if (b.status === 'QA Review') {
+          if (!isTouchscreen) return true;
+          const jo = b.jobOrderId ? db.jobOrders.find((j) => j.id === b.jobOrderId) : undefined;
+          return !jo || (jo.status !== 'Completed' && jo.status !== 'Cancelled');
+        }
+        return false;
+      });
     }
     if (statusFilter === 'Released') {
       return allBatches.filter((b) => b.status === 'Released');
     }
     return allBatches;
-  }, [allBatches, isTouchscreen, statusFilter]);
+  }, [allBatches, db.jobOrders, isTouchscreen, statusFilter]);
 
   const selectedBatch: BatchRun | undefined = isTouchscreen
-    ? allBatches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0]
+    ? filteredBatches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0]
     : allBatches.find((b) => b.id === selectedBatchId) ?? filteredBatches[0] ?? allBatches[0];
 
   const selectedRecipe = db.recipes.find((r) => r.id === selectedBatch?.recipeId);
@@ -193,6 +218,9 @@ export function BatchingView({
   useEffect(() => {
     if (!selectedBatch) return;
     setActionError(null);
+    setFinishAuthModalOpen(false);
+    setFinishAuthPassword('');
+    setFinishAuthError(null);
   }, [selectedBatch?.id]);
 
   useEffect(() => {
@@ -330,13 +358,328 @@ export function BatchingView({
       (sum, a) => sum + a.lotsUsed.filter((l) => l.verified).length,
       0
     ) ?? 0;
+  const weighedSumKg =
+    selectedBatch?.allocations.reduce(
+      (sum, a) =>
+        sum +
+        a.lotsUsed.reduce((s, l) => s + (l.actualWeighedKg ?? l.allocatedKg), 0),
+      0
+    ) ?? 0;
   const allWeighed = totalLots > 0 && weighedLots === totalLots;
   const isEditable =
     selectedBatch?.status === 'In Progress' || selectedBatch?.status === 'Planned';
 
+  const linkedJobOrder = selectedBatch?.jobOrderId
+    ? db.jobOrders.find((j) => j.id === selectedBatch.jobOrderId)
+    : undefined;
+  const isJobOrderOnHold = linkedJobOrder?.status === 'On Hold';
+  const joActiveBatches = useMemo(() => {
+    if (!linkedJobOrder) return [];
+    return allBatches.filter(
+      (b) => b.jobOrderId === linkedJobOrder.id && b.status !== 'Cancelled'
+    );
+  }, [allBatches, linkedJobOrder]);
+  const otherNotDoneJoBatches = selectedBatch
+    ? joActiveBatches.filter(
+        (b) =>
+          b.id !== selectedBatch.id &&
+          b.status !== 'QA Review' &&
+          b.status !== 'Released'
+      )
+    : [];
+  const otherUnfinishedJoBatches = selectedBatch
+    ? joActiveBatches.filter(
+        (b) =>
+          b.id !== selectedBatch.id &&
+          (b.status === 'In Progress' || b.status === 'Planned')
+      )
+    : [];
+  const isLastUnfinishedInJo =
+    Boolean(linkedJobOrder) &&
+    linkedJobOrder?.status !== 'Completed' &&
+    linkedJobOrder?.status !== 'Cancelled' &&
+    otherNotDoneJoBatches.length === 0;
+  const canFulfillAlreadyWeighedJo =
+    Boolean(selectedBatch) &&
+    selectedBatch?.status === 'QA Review' &&
+    isLastUnfinishedInJo &&
+    (canWeigh || canJobDispatch);
+  const canFinishNow = Boolean(selectedBatch) && canWeigh && allWeighed && isEditable;
+  const shouldShowFinishBar =
+    !isJobOrderOnHold && (canFinishNow || canFulfillAlreadyWeighedJo);
+
+  const nextQueuedBatch = useMemo(() => {
+    if (!selectedBatch) return undefined;
+    if (!isJobOrderOnHold && otherUnfinishedJoBatches.length > 0) {
+      return otherUnfinishedJoBatches[0];
+    }
+    return allBatches.find((b) => {
+      if (b.id === selectedBatch.id) return false;
+      if (selectedBatch.jobOrderId && b.jobOrderId === selectedBatch.jobOrderId) return false;
+      if (b.status !== 'In Progress' && b.status !== 'Planned') return false;
+      if (b.jobOrderId) {
+        const jo = db.jobOrders.find((j) => j.id === b.jobOrderId);
+        if (
+          jo &&
+          (jo.status === 'Completed' || jo.status === 'Cancelled' || jo.status === 'On Hold')
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [allBatches, db.jobOrders, isJobOrderOnHold, otherUnfinishedJoBatches, selectedBatch]);
+
+  const authorizedFinishUsers = useMemo(() => {
+    return db.users
+      .filter(
+        (u) => hasPermission(u, 'action:weigh') || hasPermission(u, 'action:jobDispatch')
+      )
+      .slice()
+      .sort((a, b) => {
+        if (a.id === activeUser.id && a.hasPin) return -1;
+        if (b.id === activeUser.id && b.hasPin) return 1;
+        if (Boolean(a.hasPin) !== Boolean(b.hasPin)) return a.hasPin ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }, [db.users, activeUser.id]);
+
+  const openFinishAuthPrompt = () => {
+    if (!selectedBatch) return;
+    const preferred =
+      authorizedFinishUsers.find((u) => u.id === activeUser.id && u.hasPin) ??
+      authorizedFinishUsers.find((u) => u.hasPin) ??
+      authorizedFinishUsers[0];
+    setFinishAuthUserId(preferred?.id ?? activeUser.id);
+    setFinishAuthPassword('');
+    setFinishAuthShowPassword(false);
+    setFinishAuthError(null);
+    setFinishAuthModalOpen(true);
+  };
+
+  const executeFinishAndAdvance = async (auth?: {
+    authUserId: string;
+    authPassword: string;
+  }) => {
+    if (!selectedBatch) return;
+    setActionError(null);
+    setFinishNotice(null);
+    if (auth) {
+      setFinishAuthError(null);
+    }
+    setSaving(true);
+    try {
+      let fulfilled = false;
+      let nextBatchId: string | null = nextQueuedBatch?.id ?? null;
+
+      if (canFinishNow) {
+        const result = await api.completeBatch(selectedBatch.id, {
+          actualYieldKg:
+            weighedSumKg > 0
+              ? Math.round(weighedSumKg * 1000) / 1000
+              : selectedBatch.targetBatchSizeKg,
+          operator: activeUser.name,
+          fulfillJobOrder: isLastUnfinishedInJo,
+          ...(auth
+            ? {
+                requireAuthPassword: true,
+                authUserId: auth.authUserId,
+                authPassword: auth.authPassword
+              }
+            : {})
+        });
+        fulfilled = Boolean(result.jobOrderFulfilled);
+        nextBatchId = result.nextBatchId ?? nextBatchId;
+      } else if (canFulfillAlreadyWeighedJo && linkedJobOrder) {
+        const result = await api.fulfillJobOrder(linkedJobOrder.id, {
+          operator: activeUser.name,
+          ...(auth
+            ? {
+                requireAuthPassword: true,
+                authUserId: auth.authUserId,
+                authPassword: auth.authPassword
+              }
+            : {})
+        });
+        fulfilled = true;
+        nextBatchId = result.nextBatchId ?? nextBatchId;
+      }
+
+      setFinishAuthModalOpen(false);
+      setFinishAuthPassword('');
+      setFinishAuthShowPassword(false);
+      setFinishAuthError(null);
+
+      await onRefresh();
+
+      const nextBatchLabel = nextBatchId
+        ? allBatches.find((b) => b.id === nextBatchId)
+        : undefined;
+
+      if (nextBatchId) {
+        setStandaloneScaleMode(false);
+        setSelectedBatchId(nextBatchId);
+        setExecTab('terminal');
+        setFinishNotice(
+          fulfilled && linkedJobOrder
+            ? `Job Order ${linkedJobOrder.jobNumber} fulfilled — moved to next job order${
+                nextBatchLabel?.jobNumber
+                  ? ` (${nextBatchLabel.jobNumber} · ${nextBatchLabel.batchNumber})`
+                  : nextBatchLabel
+                  ? ` (${nextBatchLabel.batchNumber})`
+                  : ''
+              }.`
+            : `Batch ${selectedBatch.batchNumber} finished — moved to ${
+                nextBatchLabel ? nextBatchLabel.batchNumber : 'next batch'
+              }.`
+        );
+      } else {
+        setSelectedBatchId('');
+        if (isTouchscreen) {
+          setStandaloneScaleMode(true);
+        }
+        setFinishNotice(
+          fulfilled && linkedJobOrder
+            ? `Job Order ${linkedJobOrder.jobNumber} fulfilled! No more active job orders queued.`
+            : `Batch ${selectedBatch.batchNumber} finished! No more active batches queued.`
+        );
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to finish and fulfill job order.';
+      if (auth) {
+        setFinishAuthError(message);
+      } else {
+        setActionError(message);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSubmitFinishAuth = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = finishAuthPassword.trim();
+    if (!trimmed) {
+      setFinishAuthError('Password / PIN is required to proceed.');
+      return;
+    }
+    void executeFinishAndAdvance({
+      authUserId: finishAuthUserId || activeUser.id,
+      authPassword: trimmed
+    });
+  };
+
+  const renderFinishBanner = () => {
+    if (!selectedBatch || !shouldShowFinishBar) return null;
+    const isFulfillAction = isLastUnfinishedInJo;
+    return (
+      <div className="p-4 border-2 border-emerald-600 bg-emerald-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded">
+        <div className="space-y-0.5 text-xs text-emerald-950 min-w-0">
+          <div className="text-sm font-display font-bold text-emerald-900 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              {isFulfillAction && linkedJobOrder
+                ? `Job Order ${linkedJobOrder.jobNumber} Done — Ready to Finish`
+                : `All ${totalLots} Ingredients Weighed — Ready to Finish`}
+            </span>
+          </div>
+          <p className="text-emerald-800">
+            {canFinishNow
+              ? `Weighed total ${formatWeight(weighedSumKg, weightUnit, 2)}. Press Finish to deduct stock${
+                  isFulfillAction && linkedJobOrder
+                    ? `, fulfill ${linkedJobOrder.jobNumber},`
+                    : ''
+                } and ${nextQueuedBatch ? 'go to the next job order.' : 'complete the queue.'}`
+              : `Press Finish to mark ${linkedJobOrder?.jobNumber ?? 'this job order'} fulfilled and ${
+                  nextQueuedBatch ? 'go to the next job order.' : 'clear the active queue.'
+                }`}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => {
+            if (isTouchscreen) {
+              openFinishAuthPrompt();
+            } else {
+              void executeFinishAndAdvance();
+            }
+          }}
+          className="touch-key min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-emerald-800 rounded whitespace-nowrap shrink-0 shadow-sm disabled:opacity-50"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            {saving
+              ? 'Finishing...'
+              : isFulfillAction
+              ? nextQueuedBatch
+                ? 'Finish & Next Job Order'
+                : 'Finish & Fulfill Job Order'
+              : nextQueuedBatch
+              ? 'Finish Batch & Next'
+              : 'Finish Batch'}
+          </span>
+          {!saving && nextQueuedBatch && <ArrowRight className="w-4 h-4 shrink-0" />}
+        </button>
+      </div>
+    );
+  };
+
+  const renderHoldBanner = () => {
+    if (!isJobOrderOnHold || !linkedJobOrder) return null;
+    return (
+      <div className="p-4 border-2 border-red-600 bg-red-50 flex items-start gap-3 rounded">
+        <PauseCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+        <div className="space-y-0.5 text-xs text-red-950 min-w-0">
+          <div className="text-sm font-display font-bold text-red-800">
+            JOB ORDER ON HOLD — Weighing Paused ({linkedJobOrder.jobNumber})
+          </div>
+          <div className="text-red-900">
+            {linkedJobOrder.holdReason
+              ? `Reason: ${linkedJobOrder.holdReason}`
+              : 'This job order has been paused from the PC App due to an urgent hold.'}
+          </div>
+          <div className="font-mono text-[11px] text-red-700">
+            {linkedJobOrder.heldBy ? `Held by ${linkedJobOrder.heldBy}` : 'On Hold'}
+            {linkedJobOrder.heldAt
+              ? ` · ${linkedJobOrder.heldAt.slice(0, 19).replace('T', ' ')}`
+              : ''}
+            {' · '}Release the hold from the PC App to resume weighing.
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const showBatchSelector =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showBatchSelector;
+  const showStageAndPick =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showStageAndPick;
+  const effectiveExecTab: ExecStepTab =
+    isTouchscreen && !showStageAndPick ? 'terminal' : execTab;
+
   return (
     <div className="space-y-4">
+      {finishNotice && (
+        <div className="px-4 py-3 border border-emerald-400 bg-emerald-50 text-xs font-medium text-emerald-900 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{finishNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFinishNotice(null)}
+            className="text-emerald-800 hover:text-emerald-950 font-semibold whitespace-nowrap"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Compact Touch Batch Selector Bar */}
+      {showBatchSelector && (
       <section className="border border-slate-300 bg-white p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
           {!isTouchscreen && (
@@ -374,13 +717,13 @@ export function BatchingView({
                 }`}
               />
               <div>
-                <div className="font-semibold leading-tight">Weight Indicator</div>
+                <div className="font-semibold leading-tight">Free-Weigh Scale</div>
                 <div
                   className={`text-[11px] font-mono ${
                     standaloneScaleMode || !selectedBatch ? 'text-blue-100' : 'text-slate-500'
                   }`}
                 >
-                  Scale Mode
+                  Indicator Mode
                 </div>
               </div>
             </button>
@@ -389,6 +732,10 @@ export function BatchingView({
           <div className="flex flex-wrap items-center gap-2">
             {filteredBatches.map((batch) => {
               const active = (!isTouchscreen || !standaloneScaleMode) && selectedBatch?.id === batch.id;
+              const cardJo = batch.jobOrderId
+                ? db.jobOrders.find((j) => j.id === batch.jobOrderId)
+                : undefined;
+              const cardOnHold = cardJo?.status === 'On Hold';
               const bTotal = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
               const bDone = batch.allocations.reduce(
                 (s, a) => s + a.lotsUsed.filter((l) => l.verified).length,
@@ -404,16 +751,27 @@ export function BatchingView({
                     setExecTab('terminal');
                   }}
                   className={`touch-key px-3.5 py-2 text-xs rounded border text-left transition-colors ${
-                    active
+                    cardOnHold
+                      ? active
+                        ? 'bg-red-50 border-red-600 text-slate-900 ring-1 ring-red-600'
+                        : 'bg-red-50/70 border-red-300 text-slate-900 hover:border-red-500'
+                      : active
                       ? 'bg-blue-50 border-[#0047B3] text-slate-900 ring-1 ring-[#0047B3]'
                       : 'bg-slate-50 border-slate-300 text-slate-800 hover:border-slate-500'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-semibold text-slate-900">{batch.batchNumber}</span>
-                    <span className="font-mono text-[11px] font-semibold text-[#0047B3]">
-                      {bDone}/{bTotal}
-                    </span>
+                    {cardOnHold ? (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold text-red-700">
+                        <PauseCircle className="w-3 h-3" />
+                        <span>ON HOLD</span>
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[11px] font-semibold text-[#0047B3]">
+                        {bDone}/{bTotal}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] text-slate-600 truncate max-w-[200px]">
                     {batch.recipeName} · {formatWeight(batch.targetBatchSizeKg, weightUnit, 0)}
@@ -453,25 +811,68 @@ export function BatchingView({
           </button>
         )}
       </section>
+      )}
 
-      {/* Main Guided Operator Station or Touchscreen Scale Weight Indicator */}
+      {/* Unified Touchscreen Scale Indicator & Batch Weighing Terminal */}
       {isTouchscreen && (standaloneScaleMode || !selectedBatch) ? (
-        <ScaleWeightIndicator
+        <WeighingTerminal
           db={db}
+          batch={null}
           activeUser={activeUser}
+          interfaceMode="touchscreen"
           touchSettings={touchSettings}
+          onSelectBatch={(id) => {
+            setStandaloneScaleMode(false);
+            setSelectedBatchId(id);
+          }}
+          onRequestSwitchUser={onRequestSwitchUser}
+          onRefresh={onRefresh}
           onOpenLabel={(lbl) => setPrintLabel(lbl)}
           statusBanner={
             !selectedBatch
               ? db.batches.length === 0
-                ? 'No production batches created yet. Scale weight indicator is active for weighing; start batch jobs in the PC App.'
-                : 'No active batches in queue. Scale weight indicator is active for standalone weighing.'
-              : undefined
+                ? 'No production batches queued — unified touchscreen scale weight indicator is ready for Free-Weigh / Check-Weigh.'
+                : 'No active batches in queue — unified touchscreen scale weight indicator is ready for Free-Weigh / Check-Weigh.'
+              : 'Free-Weigh Scale Indicator Mode active — tap any batch card above to resume recipe weighing.'
           }
         />
+      ) : selectedBatch && isTouchscreen && !showStageAndPick ? (
+        <div className="space-y-4">
+          {actionError && (
+            <div className="px-5 py-3 bg-red-50 border border-red-200 text-xs text-red-800 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>{actionError}</span>
+            </div>
+          )}
+
+          {renderHoldBanner()}
+
+          {renderFinishBanner()}
+
+          {selectedBatch.status === 'QA Review' && !shouldShowFinishBar && (
+            <div className="p-4 border border-amber-300 bg-amber-50 text-xs text-amber-900">
+              <span className="font-semibold text-slate-900">Weigh-out complete — awaiting QA Sign-Off.</span>{' '}
+              Finished lot <span className="font-mono font-semibold">{selectedBatch.finishedLotCode}</span> is queued for QA release.
+            </div>
+          )}
+
+          <WeighingTerminal
+            db={db}
+            batch={selectedBatch}
+            activeUser={activeUser}
+            interfaceMode="touchscreen"
+            touchSettings={touchSettings}
+            onSelectBatch={(id) => setSelectedBatchId(id)}
+            onRequestSwitchUser={onRequestSwitchUser}
+            onRefresh={onRefresh}
+            onOpenLabel={(lbl) => setPrintLabel(lbl)}
+          />
+
+          {renderFinishBanner()}
+        </div>
       ) : selectedBatch ? (
         <section className="border border-slate-300 bg-white divide-y divide-slate-200">
-          {/* Streamlined Batch Context Header + 4-Step Touch Stepper */}
+          {/* Streamlined Batch Context Header + 2-Step Touch Stepper */}
           <div className="p-4 sm:p-5 bg-slate-100 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="min-w-0">
@@ -585,7 +986,7 @@ export function BatchingView({
                 type="button"
                 onClick={() => setExecTab('picking')}
                 className={`touch-key px-3.5 py-2.5 rounded border text-left transition-colors flex items-center justify-between gap-2 ${
-                  execTab === 'picking'
+                  effectiveExecTab === 'picking'
                     ? 'bg-[#0047B3] border-[#003380] text-white'
                     : 'bg-white border-slate-300 text-slate-800 hover:border-slate-500'
                 }`}
@@ -597,7 +998,7 @@ export function BatchingView({
                   </div>
                   <div
                     className={`font-mono text-[11px] mt-0.5 ${
-                      execTab === 'picking' ? 'text-blue-100' : 'text-slate-600'
+                      effectiveExecTab === 'picking' ? 'text-blue-100' : 'text-slate-600'
                     }`}
                   >
                     {pickedCount}/{pickingItems.length} lots staged
@@ -606,7 +1007,7 @@ export function BatchingView({
                 {pickingItems.length > 0 && pickedCount === pickingItems.length && (
                   <CheckCircle2
                     className={`w-4 h-4 shrink-0 ${
-                      execTab === 'picking' ? 'text-white' : 'text-emerald-600'
+                      effectiveExecTab === 'picking' ? 'text-white' : 'text-emerald-600'
                     }`}
                   />
                 )}
@@ -616,7 +1017,7 @@ export function BatchingView({
                 type="button"
                 onClick={() => setExecTab('terminal')}
                 className={`touch-key px-3.5 py-2.5 rounded border text-left transition-colors flex items-center justify-between gap-2 ${
-                  execTab === 'terminal'
+                  effectiveExecTab === 'terminal'
                     ? 'bg-[#0047B3] border-[#003380] text-white'
                     : 'bg-white border-slate-300 text-slate-800 hover:border-slate-500'
                 }`}
@@ -628,7 +1029,7 @@ export function BatchingView({
                   </div>
                   <div
                     className={`font-mono text-[11px] mt-0.5 ${
-                      execTab === 'terminal' ? 'text-blue-100' : 'text-slate-600'
+                      effectiveExecTab === 'terminal' ? 'text-blue-100' : 'text-slate-600'
                     }`}
                   >
                     {weighedLots}/{totalLots} weighed
@@ -637,25 +1038,13 @@ export function BatchingView({
                 {allWeighed && (
                   <CheckCircle2
                     className={`w-4 h-4 shrink-0 ${
-                      execTab === 'terminal' ? 'text-white' : 'text-emerald-600'
+                      effectiveExecTab === 'terminal' ? 'text-white' : 'text-emerald-600'
                     }`}
                   />
                 )}
               </button>
             </div>
           </div>
-
-          {isTouchscreen && execTab !== 'terminal' && (
-            <div className="p-3 sm:p-4 bg-slate-50">
-              <ScaleWeightIndicator
-                db={db}
-                activeUser={activeUser}
-                variant="compact"
-                onOpenLabel={(lbl) => setPrintLabel(lbl)}
-                onOpenFullTerminal={() => setExecTab('terminal')}
-              />
-            </div>
-          )}
 
           {actionError && (
             <div className="px-5 py-3 bg-red-50 border-y border-red-200 text-xs text-red-800 flex items-center gap-2">
@@ -665,8 +1054,9 @@ export function BatchingView({
           )}
 
           {/* STEP 1: Multi-Stage Picking & Completeness Check */}
-          {execTab === 'picking' && (
+          {effectiveExecTab === 'picking' && (
             <div className="p-5 space-y-4">
+              {renderHoldBanner()}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-base font-display font-semibold text-slate-900">
@@ -677,7 +1067,7 @@ export function BatchingView({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {isEditable && canWeigh && (
+                  {isEditable && canWeigh && !isJobOrderOnHold && (
                     <button
                       type="button"
                       disabled={saving || selectedBatch.pickingVerified}
@@ -710,7 +1100,7 @@ export function BatchingView({
                   <button
                     key={`${item.materialId}-${item.lotCode}`}
                     type="button"
-                    disabled={saving || !isEditable || !canWeigh}
+                    disabled={saving || !isEditable || !canWeigh || isJobOrderOnHold}
                     onClick={() => handleTogglePick(item.materialId, item.lotCode)}
                     className={`touch-key p-4 rounded border text-left transition-colors flex items-center justify-between gap-4 disabled:opacity-70 ${
                       item.picked
@@ -760,9 +1150,10 @@ export function BatchingView({
           )}
 
           {/* STEP 2: Touch Weighing Terminal */}
-          {execTab === 'terminal' && (
+          {effectiveExecTab === 'terminal' && (
             <div className="p-4 sm:p-5 space-y-4">
-              {selectedBatch.status === 'QA Review' && (
+              {renderHoldBanner()}
+              {selectedBatch.status === 'QA Review' && !shouldShowFinishBar && (
                 <div className="p-4 border border-amber-300 bg-amber-50 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-amber-900">
                     <span className="font-semibold text-slate-900">Weigh-out complete — awaiting QA Sign-Off.</span>{' '}
@@ -781,6 +1172,8 @@ export function BatchingView({
                 </div>
               )}
 
+              {renderFinishBanner()}
+
               <WeighingTerminal
                 db={db}
                 batch={selectedBatch}
@@ -793,13 +1186,7 @@ export function BatchingView({
                 onOpenLabel={(lbl) => setPrintLabel(lbl)}
               />
 
-              {allWeighed && isEditable && (
-                <div className="p-4 border border-emerald-300 bg-emerald-50 flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-emerald-900">
-                    <span className="font-semibold text-slate-900">All {totalLots} ingredients weighed and verified!</span>
-                  </div>
-                </div>
-              )}
+              {renderFinishBanner()}
             </div>
           )}
         </section>
@@ -1028,6 +1415,201 @@ export function BatchingView({
                 >
                   <Play className="w-3.5 h-3.5" />
                   <span>{saving ? 'Allocating Lots...' : 'Reserve FEFO Lots & Start Batch'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Password Authorization Pop-up for Finishing Job Order / Batch in Touchscreen App */}
+      {finishAuthModalOpen && selectedBatch && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="finish-jo-auth-title"
+        >
+          <div className="bg-white border border-slate-300 rounded-lg shadow-xl max-w-md w-full overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#0047B3] border-b border-[#003380] flex items-center justify-between text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <h3
+                  id="finish-jo-auth-title"
+                  className="text-sm font-display font-bold truncate"
+                >
+                  {isLastUnfinishedInJo
+                    ? 'Password Required to Finish Job Order'
+                    : 'Password Required to Finish Batch'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setFinishAuthModalOpen(false);
+                  setFinishAuthPassword('');
+                  setFinishAuthError(null);
+                }}
+                aria-label="Close finish authorization dialog"
+                className="p-1 text-blue-100 hover:text-white rounded disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitFinishAuth} className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-emerald-50 border border-emerald-300 rounded text-emerald-950 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-emerald-900">
+                    {linkedJobOrder ? linkedJobOrder.jobNumber : selectedBatch.batchNumber}
+                  </span>
+                  <span className="font-mono font-semibold text-emerald-800">
+                    {formatWeight(
+                      weighedSumKg > 0 ? weighedSumKg : selectedBatch.targetBatchSizeKg,
+                      weightUnit,
+                      2
+                    )}
+                  </span>
+                </div>
+                <div className="font-semibold text-slate-900 truncate">
+                  {selectedBatch.recipeName}
+                </div>
+                <div className="text-[11px] font-mono text-emerald-800">
+                  Batch {selectedBatch.batchNumber}
+                  {isLastUnfinishedInJo && linkedJobOrder
+                    ? ` · Marks ${linkedJobOrder.jobNumber} Completed`
+                    : ''}
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="finish-auth-user"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Authorizing User
+                </label>
+                <select
+                  id="finish-auth-user"
+                  value={finishAuthUserId}
+                  onChange={(e) => {
+                    setFinishAuthUserId(e.target.value);
+                    setFinishAuthError(null);
+                  }}
+                  className="touch-key w-full px-3 py-2 bg-white border border-slate-300 rounded text-slate-900 font-medium"
+                >
+                  {authorizedFinishUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} ({u.role}){u.hasPin ? '' : ' — No PIN set'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="finish-auth-password"
+                  className="block font-semibold text-slate-700 mb-1"
+                >
+                  Password / Terminal PIN
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="finish-auth-password"
+                    type={finishAuthShowPassword ? 'text' : 'password'}
+                    autoFocus
+                    autoComplete="off"
+                    value={finishAuthPassword}
+                    onChange={(e) => {
+                      setFinishAuthPassword(e.target.value);
+                      setFinishAuthError(null);
+                    }}
+                    placeholder="Enter password or PIN..."
+                    className="touch-key w-full pl-9 pr-10 py-2 font-mono text-sm bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFinishAuthShowPassword((v) => !v)}
+                    aria-label={finishAuthShowPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 p-1 text-slate-500 hover:text-slate-800"
+                  >
+                    {finishAuthShowPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Compact Touch PIN Keypad */}
+                <div className="mt-2 grid grid-cols-6 gap-1.5 font-mono text-xs font-semibold">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((digit) => (
+                    <button
+                      key={digit}
+                      type="button"
+                      onClick={() => {
+                        setFinishAuthPassword((prev) =>
+                          prev.length >= 24 ? prev : prev + digit
+                        );
+                        setFinishAuthError(null);
+                      }}
+                      className="py-2 bg-slate-100 hover:bg-blue-50 border border-slate-300 rounded text-slate-900 active:scale-[0.97]"
+                    >
+                      {digit}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFinishAuthPassword((prev) => prev.slice(0, -1));
+                      setFinishAuthError(null);
+                    }}
+                    aria-label="Backspace password"
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 flex items-center justify-center"
+                  >
+                    <Delete className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFinishAuthPassword('');
+                      setFinishAuthError(null);
+                    }}
+                    className="py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 text-[11px]"
+                  >
+                    CLR
+                  </button>
+                </div>
+              </div>
+
+              {finishAuthError && (
+                <div className="p-2.5 bg-red-50 border border-red-300 rounded text-red-800 font-medium">
+                  {finishAuthError}
+                </div>
+              )}
+
+              <div className="pt-1 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    setFinishAuthModalOpen(false);
+                    setFinishAuthPassword('');
+                    setFinishAuthError(null);
+                  }}
+                  className="touch-key px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || !finishAuthPassword.trim()}
+                  className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-emerald-800 rounded disabled:opacity-40"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>{saving ? 'Verifying...' : 'Authorize & Finish'}</span>
                 </button>
               </div>
             </form>

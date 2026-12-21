@@ -212,3 +212,34 @@ export function downloadCsv(filename: string, headers: string[], rows: (string |
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export function formatPackingSize(
+  bagWeightKg: number | undefined,
+  packingUnit: string | undefined,
+  unit: WeightDisplayUnit = 'kg'
+): string | null {
+  if (!bagWeightKg || !Number.isFinite(bagWeightKg) || bagWeightKg <= 0) {
+    return packingUnit === 'Bulk' ? 'Bulk' : null;
+  }
+  const displayVal = kgToDisplay(bagWeightKg, unit);
+  const formatted = Number.isInteger(displayVal)
+    ? displayVal.toLocaleString('en-US')
+    : Number(displayVal.toFixed(unit === 'g' ? 0 : 2)).toString();
+  const container = packingUnit?.trim() || 'Bag';
+  return `${formatted} ${unit} / ${container}`;
+}
+
+export function formatPackCount(
+  totalKg: number,
+  bagWeightKg: number | undefined,
+  packingUnit: string | undefined
+): string | null {
+  if (!bagWeightKg || !Number.isFinite(bagWeightKg) || bagWeightKg <= 0 || totalKg <= 0) {
+    return null;
+  }
+  const count = totalKg / bagWeightKg;
+  const rounded = Math.abs(count - Math.round(count)) < 0.01 ? Math.round(count) : Number(count.toFixed(1));
+  const container = packingUnit?.trim() || 'Bag';
+  const plural = rounded === 1 ? container : `${container}s`;
+  return `${rounded} ${plural}`;
+}

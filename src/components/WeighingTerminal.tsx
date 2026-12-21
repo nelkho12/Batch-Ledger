@@ -24,6 +24,7 @@ import {
   Scale,
   Sliders,
   Split,
+  Target,
   Unlock,
   UserCheck,
   X,
@@ -49,11 +50,11 @@ import {
 import { hasPermission } from '../utils/permissions';
 import { GhsDiamondIcon, type PrintableLabelData } from './LabelPrintModal';
 import { RadialTargetGauge } from './RadialTargetGauge';
-import { ScaleWeightIndicator } from './ScaleWeightIndicator';
+import { DEFAULT_FALLBACK_SCALE, RadialCapacityGauge } from './ScaleWeightIndicator';
 
 interface WeighingTerminalProps {
   db: ManufacturingDatabase;
-  batch: BatchRun;
+  batch?: BatchRun | null;
   activeUser: WorkstationUser;
   interfaceMode?: InterfaceMode;
   touchSettings?: TouchscreenUiSettings;
@@ -61,6 +62,7 @@ interface WeighingTerminalProps {
   onRequestSwitchUser: (badgeBarcode: string) => void;
   onRefresh: () => Promise<void>;
   onOpenLabel: (label: PrintableLabelData) => void;
+  statusBanner?: string;
 }
 
 interface WeighTargetRow {
@@ -86,25 +88,62 @@ interface WeighTargetRow {
 
 export function WeighingTerminal({
   db,
-  batch,
+  batch = null,
   activeUser,
   interfaceMode = 'touchscreen',
   touchSettings,
   onSelectBatch,
   onRequestSwitchUser,
   onRefresh,
-  onOpenLabel
+  onOpenLabel,
+  statusBanner
 }: WeighingTerminalProps) {
   const isTouchscreen = interfaceMode === 'touchscreen';
   const showRadialGauge = !isTouchscreen || !touchSettings ? true : touchSettings.showRadialGauge;
+  const showBarcodeScanner =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showBarcodeScanner;
+  const showScaleSelector =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showScaleSelector;
+  const showSopStrip = !isTouchscreen || !touchSettings ? true : touchSettings.showSopStrip;
+  const showJobOrderProgress =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showJobOrderProgress;
+  const showLoadCellControls =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showLoadCellControls;
+  const showManualKeypad =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showManualKeypad;
+  const showOperatorNotes =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showOperatorNotes;
+  const showComponentQueue =
+    !isTouchscreen || !touchSettings ? true : touchSettings.showComponentQueue;
   const readoutSize = isTouchscreen && touchSettings ? touchSettings.readoutSize : 'standard';
   const weightUnit: WeightDisplayUnit = db.systemSettings?.weightUnit ?? 'kg';
   const canWeigh = hasPermission(activeUser, 'action:weigh');
   const canOverdoseRecalc = hasPermission(activeUser, 'action:overdoseRecalc');
   const [weighMode, setWeighMode] = useState<'vertical' | 'horizontal' | 'chaotic'>('vertical');
   const [campaignMaterialId, setCampaignMaterialId] = useState<string>(
-    batch.allocations[0]?.materialId ?? ''
+    batch?.allocations[0]?.materialId ?? ''
   );
+
+  // Free-Weigh Check-Weigh & Display Hold controls
+  const [holdActive, setHoldActive] = useState(false);
+  const [heldSnapshot, setHeldSnapshot] = useState<{ grossKg: number; tareKg: number } | null>(null);
+  const [checkWeighEnabled, setCheckWeighEnabled] = useState(false);
+  const [targetWeightInput, setTargetWeightInput] = useState(formatWeightPlain(1, weightUnit, 2));
+  const [tolerancePct, setTolerancePct] = useState<number>(1.0);
+  const prevUnitRef = useRef<WeightDisplayUnit>(weightUnit);
+  useEffect(() => {
+    if (prevUnitRef.current !== weightUnit) {
+      const currentVal = Number(targetWeightInput);
+      if (Number.isFinite(currentVal) && currentVal > 0) {
+        setTargetWeightInput(
+          formatWeightPlain(displayToKg(currentVal, prevUnitRef.current), weightUnit, 2)
+        );
+      } else {
+        setTargetWeightInput(formatWeightPlain(1, weightUnit, 2));
+      }
+      prevUnitRef.current = weightUnit;
+    }
+  }, [weightUnit, targetWeightInput]);
 
   useEffect(() => {
     if (isTouchscreen && weighMode !== 'vertical') {
@@ -113,13 +152,14 @@ export function WeighingTerminal({
   }, [isTouchscreen, weighMode]);
 
   // Confidential mode masking for Level 1 Weighing Operators
-  const activeRecipe = db.recipes.find((r) => r.id === batch.recipeId);
+  const activeRecipe = batch ? db.recipes.find((r) => r.id === batch.recipeId) : undefined;
   const maskConfidential = Boolean(
     activeRecipe?.confidential && activeUser.role === 'Weighing Operator'
   );
 
   // Build rows for Vertical (Batch Sequential), Horizontal (Campaign Cross-Weigh), or Chaotic (Free-Order)
   const queueRows: WeighTargetRow[] = useMemo(() => {
+    if (!batch) return [];
     const sourceBatches =
       weighMode === 'horizontal'
         ? db.batches.filter(
@@ -175,27 +215,38 @@ export function WeighingTerminal({
 
   const [selectedKey, setSelectedKey] = useState<string>('');
   const selectedRowIndex = useMemo(() => {
+    if (queueRows.length === 0) return -1;
     const idx = queueRows.findIndex((r) => `${r.batchId}:${r.materialId}:${r.lotId}` === selectedKey);
     if (idx >= 0) return idx;
     const firstPending = queueRows.findIndex((r) => !r.verified);
     return firstPending >= 0 ? firstPending : 0;
   }, [queueRows, selectedKey]);
 
-  const selectedRow = queueRows[selectedRowIndex];
+  const selectedRow = selectedRowIndex >= 0 ? queueRows[selectedRowIndex] : undefined;
   const currentRowKey = selectedRow
     ? `${selectedRow.batchId}:${selectedRow.materialId}:${selectedRow.lotId}`
     : '';
+  const isFreeWeigh = !batch || !selectedRow;
 
   const activeMaterial = db.materials.find((m) => m.id === selectedRow?.materialId);
   const activeLot = db.lots.find((l) => l.id === selectedRow?.lotId);
-  const targetBatch = db.batches.find((b) => b.id === (selectedRow?.batchId ?? batch.id)) ?? batch;
+  const targetBatch: BatchRun | null = batch
+    ? db.batches.find((b) => b.id === (selectedRow?.batchId ?? batch.id)) ?? batch
+    : null;
+  const targetJobOrder = targetBatch?.jobOrderId
+    ? db.jobOrders.find((j) => j.id === targetBatch.jobOrderId)
+    : undefined;
+  const isTargetJobOnHold = targetJobOrder?.status === 'On Hold';
 
   // Potency toggle & Lot scan confirmation tracking
   const [usePotencyTarget, setUsePotencyTarget] = useState(false);
   const [verifiedLotKeys, setVerifiedLotKeys] = useState<Record<string, boolean>>({});
 
+  const checkWeighTargetKg = Math.max(0, displayToKg(Number(targetWeightInput) || 0, weightUnit));
   const effectiveTargetKg = useMemo(() => {
-    if (!selectedRow) return 0;
+    if (!selectedRow) {
+      return checkWeighEnabled ? checkWeighTargetKg : 0;
+    }
     if (
       usePotencyTarget &&
       selectedRow.potencyAdjustedKg &&
@@ -204,16 +255,21 @@ export function WeighingTerminal({
       return selectedRow.potencyAdjustedKg;
     }
     return selectedRow.allocatedKg;
-  }, [selectedRow, usePotencyTarget]);
+  }, [selectedRow, usePotencyTarget, checkWeighEnabled, checkWeighTargetKg]);
+
+  const availableScales = db.scales.length > 0 ? db.scales : [DEFAULT_FALLBACK_SCALE];
+  const hasConfiguredScales = db.scales.length > 0;
 
   // Automatic scale selection based on target mass
-  const autoSelectedScale = useMemo((): ScaleDevice | undefined => {
-    if (!db.scales || db.scales.length === 0) return undefined;
-    const match = db.scales.find(
-      (s) => effectiveTargetKg >= s.minKg && effectiveTargetKg <= s.maxKg
-    );
-    return match ?? db.scales[db.scales.length - 1];
-  }, [db.scales, effectiveTargetKg]);
+  const autoSelectedScale = useMemo((): ScaleDevice => {
+    if (effectiveTargetKg > 0) {
+      const match = availableScales.find(
+        (s) => effectiveTargetKg >= s.minKg && effectiveTargetKg <= s.maxKg
+      );
+      if (match) return match;
+    }
+    return availableScales[0];
+  }, [availableScales, effectiveTargetKg]);
 
   const [autoScaleEnabled, setAutoScaleEnabled] = useState(true);
   const [autoTareEnabled, setAutoTareEnabled] = useState(false);
@@ -224,15 +280,16 @@ export function WeighingTerminal({
 
   const [manualScaleId, setManualScaleId] = useState<string>('');
   const activeScale = autoScaleEnabled
-    ? autoSelectedScale ?? db.scales[0]
-    : db.scales.find((s) => s.id === manualScaleId) ?? autoSelectedScale ?? db.scales[0];
+    ? autoSelectedScale
+    : availableScales.find((s) => s.id === manualScaleId) ?? autoSelectedScale;
 
   // Scale-appropriate fine adjustment increments
   const stepDeltas = useMemo(() => {
-    if (effectiveTargetKg <= 2) return [-0.1, -0.01, -0.001, 0.001, 0.01, 0.1];
-    if (effectiveTargetKg <= 25) return [-1.0, -0.1, -0.01, 0.01, 0.1, 1.0];
+    const refKg = effectiveTargetKg > 0 ? effectiveTargetKg : activeScale.maxKg / 4;
+    if (refKg <= 2) return [-0.1, -0.01, -0.001, 0.001, 0.01, 0.1];
+    if (refKg <= 25) return [-1.0, -0.1, -0.01, 0.01, 0.1, 1.0];
     return [-5.0, -0.5, -0.05, 0.05, 0.5, 5.0];
-  }, [effectiveTargetKg]);
+  }, [effectiveTargetKg, activeScale.maxKg]);
 
   // Live scale reading, tare offset & operator notes
   const [scaleGrossKg, setScaleGrossKg] = useState<number>(0);
@@ -280,7 +337,7 @@ export function WeighingTerminal({
       const res = await api.unlockKeypad({
         authUserId: keypadAuthUserId,
         authPassword: keypadUnlockPassword.trim(),
-        batchId: targetBatch.id
+        batchId: targetBatch?.id ?? 'free-weigh'
       });
       setKeypadLocked(false);
       setKeypadUnlockPromptOpen(false);
@@ -318,7 +375,7 @@ export function WeighingTerminal({
   const [showResizePanel, setShowResizePanel] = useState(false);
   const [resizeMode, setResizeMode] = useState<'resize' | 'check_adjust'>('resize');
   const [resizeTargetInput, setResizeTargetInput] = useState(
-    formatWeightPlain(batch.targetBatchSizeKg, weightUnit, 1)
+    formatWeightPlain(batch?.targetBatchSizeKg ?? 250, weightUnit, 1)
   );
   const [checkAdjustNote, setCheckAdjustNote] = useState('');
 
@@ -365,7 +422,18 @@ export function WeighingTerminal({
 
   // Reset simulated scale reading smoothly when switching item (unless polling live hardware)
   useEffect(() => {
-    if (!selectedRow) return;
+    if (!selectedRow) {
+      setHoldActive(false);
+      setHeldSnapshot(null);
+      setKeypadBuffer('');
+      setHasWeightActivity(false);
+      setAutoAcceptCountdown(null);
+      setShowPartialPanel(false);
+      setErrorMsg(null);
+      return;
+    }
+    setHoldActive(false);
+    setHeldSnapshot(null);
     if (!autoTareEnabled) {
       setTareOffsetKg(0);
     }
@@ -395,8 +463,10 @@ export function WeighingTerminal({
   ]);
 
   useEffect(() => {
-    setResizeTargetInput(formatWeightPlain(targetBatch.targetBatchSizeKg, weightUnit, 1));
-  }, [targetBatch.id, targetBatch.targetBatchSizeKg, weightUnit]);
+    if (targetBatch) {
+      setResizeTargetInput(formatWeightPlain(targetBatch.targetBatchSizeKg, weightUnit, 1));
+    }
+  }, [targetBatch?.id, targetBatch?.targetBatchSizeKg, weightUnit]);
 
   // Reset auto-poll if scale switches back to simulated or changes
   useEffect(() => {
@@ -408,7 +478,7 @@ export function WeighingTerminal({
 
   // Periodic live read from LAN / Modbus scale when Auto-Poll is enabled
   useEffect(() => {
-    if (!autoPollHardware || !isHardwareScale || !activeScale || !canWeigh || targetBatch.paused) {
+    if (!autoPollHardware || !isHardwareScale || !activeScale || !canWeigh || targetBatch?.paused) {
       return;
     }
     let cancelled = false;
@@ -443,7 +513,7 @@ export function WeighingTerminal({
     activeScale,
     activeScaleCfg?.pollIntervalMs,
     canWeigh,
-    targetBatch.paused
+    targetBatch?.paused
   ]);
 
   useEffect(() => {
@@ -453,36 +523,52 @@ export function WeighingTerminal({
     }
   }, [activeUser.name, availableVerifiers, secondSignerName]);
 
-  const netScaleKg = Math.max(0, Math.round((scaleGrossKg - tareOffsetKg) * 1000) / 1000);
-  const lowerLimitKg = selectedRow
-    ? Math.round(effectiveTargetKg * (1 - selectedRow.tolerancePct / 100) * 1000) / 1000
+  const displayedGrossKg = holdActive && heldSnapshot ? heldSnapshot.grossKg : scaleGrossKg;
+  const displayedTareKg = holdActive && heldSnapshot ? heldSnapshot.tareKg : tareOffsetKg;
+  const netScaleKg = Math.max(0, Math.round((displayedGrossKg - displayedTareKg) * 1000) / 1000);
+
+  const scaleMaxKg = activeScale?.maxKg || 60;
+  const isOverload = displayedGrossKg > scaleMaxKg + 0.0001;
+  const capacityPct =
+    scaleMaxKg > 0 ? Math.min(100, Math.max(0, (displayedGrossKg / scaleMaxKg) * 100)) : 0;
+
+  const activeTolerancePct = selectedRow
+    ? selectedRow.tolerancePct
+    : checkWeighEnabled
+    ? tolerancePct
     : 0;
-  const upperLimitKg = selectedRow
-    ? Math.round(effectiveTargetKg * (1 + selectedRow.tolerancePct / 100) * 1000) / 1000
-    : 0;
+  const lowerLimitKg =
+    effectiveTargetKg > 0
+      ? Math.round(effectiveTargetKg * (1 - activeTolerancePct / 100) * 1000) / 1000
+      : 0;
+  const upperLimitKg =
+    effectiveTargetKg > 0
+      ? Math.round(effectiveTargetKg * (1 + activeTolerancePct / 100) * 1000) / 1000
+      : 0;
   const variancePct =
     effectiveTargetKg > 0 ? ((netScaleKg - effectiveTargetKg) / effectiveTargetKg) * 100 : 0;
-  const inTolerance =
-    selectedRow && effectiveTargetKg > 0
-      ? netScaleKg >= lowerLimitKg && netScaleKg <= upperLimitKg
-      : false;
-  const isOverdose = selectedRow ? netScaleKg > upperLimitKg + 0.0001 : false;
-  const isUnderdose =
-    selectedRow && effectiveTargetKg > 0 ? netScaleKg < lowerLimitKg - 0.0001 : false;
+  const hasToleranceTarget = Boolean(
+    (selectedRow && effectiveTargetKg > 0) || (isFreeWeigh && checkWeighEnabled && effectiveTargetKg > 0)
+  );
+  const inTolerance = hasToleranceTarget
+    ? netScaleKg >= lowerLimitKg && netScaleKg <= upperLimitKg
+    : false;
+  const isOverdose = hasToleranceTarget ? netScaleKg > upperLimitKg + 0.0001 : false;
+  const isUnderdose = hasToleranceTarget ? netScaleKg < lowerLimitKg - 0.0001 : false;
   const alarmActive =
-    !targetBatch.paused && activeScale?.calibrationStatus !== 'Out of Tolerance';
+    !targetBatch?.paused && activeScale?.calibrationStatus !== 'Out of Tolerance';
   const overdoseAlarm = alarmActive && isOverdose;
   const underdoseAlarm = alarmActive && isUnderdose;
 
   const gaugePct = useMemo(() => {
-    if (!selectedRow || effectiveTargetKg <= 0) return 50;
-    const span = Math.max(selectedRow.tolerancePct * 2.5, 0.5);
+    if (!hasToleranceTarget || effectiveTargetKg <= 0) return capacityPct;
+    const span = Math.max(activeTolerancePct * 2.5, 0.5);
     const ratio = (variancePct + span) / (span * 2);
     return Math.min(98, Math.max(2, ratio * 100));
-  }, [selectedRow, effectiveTargetKg, variancePct]);
+  }, [hasToleranceTarget, effectiveTargetKg, activeTolerancePct, variancePct, capacityPct]);
 
   const handleKeypadPress = (key: string) => {
-    if (targetBatch.paused || !canWeigh || keypadLocked) return;
+    if (targetBatch?.paused || !canWeigh || keypadLocked) return;
     if (key === 'CLR') {
       setKeypadBuffer('');
       return;
@@ -495,6 +581,8 @@ export function WeighingTerminal({
       const rawVal = Number(keypadBuffer);
       if (Number.isFinite(rawVal) && rawVal >= 0) {
         const valKg = displayToKg(rawVal, weightUnit);
+        setHoldActive(false);
+        setHeldSnapshot(null);
         setScaleGrossKg(Math.round((valKg + tareOffsetKg) * 1000) / 1000);
         setHasWeightActivity(true);
       }
@@ -532,7 +620,7 @@ export function WeighingTerminal({
       const key = `${matchedRow.batchId}:${matchedRow.materialId}:${matchedRow.lotId}`;
       setSelectedKey(key);
       setVerifiedLotKeys((prev) => ({ ...prev, [key]: true }));
-      if (matchedRow.batchId !== batch.id) {
+      if (batch && matchedRow.batchId !== batch.id) {
         onSelectBatch(matchedRow.batchId);
       }
       setBarcodeFeedback(`Lot verified: ${matchedRow.materialName} (${matchedRow.lotCode}).`);
@@ -683,7 +771,7 @@ export function WeighingTerminal({
         await onRefresh();
         reweighZeroRef.current = rowKey;
         setSelectedKey(rowKey);
-        if (row.batchId !== batch.id) {
+        if (batch && row.batchId !== batch.id) {
           onSelectBatch(row.batchId);
         }
         if (!isHardwareScale || !autoPollHardware) {
@@ -751,6 +839,7 @@ export function WeighingTerminal({
   };
 
   const handleResizeAdjust = async () => {
+    if (!targetBatch) return;
     setErrorMsg(null);
     setSaving(true);
     try {
@@ -797,6 +886,8 @@ export function WeighingTerminal({
   };
 
   const handleScaleZero = async () => {
+    setHoldActive(false);
+    setHeldSnapshot(null);
     setScaleGrossKg(0);
     setTareOffsetKg(0);
     setKeypadBuffer('');
@@ -819,6 +910,8 @@ export function WeighingTerminal({
   };
 
   const handleScaleTare = async () => {
+    setHoldActive(false);
+    setHeldSnapshot(null);
     setTareOffsetKg(scaleGrossKg);
     if (isHardwareScale && activeScale) {
       try {
@@ -838,7 +931,44 @@ export function WeighingTerminal({
     }
   };
 
+  const handleClearTare = () => {
+    if (!canWeigh) return;
+    setHoldActive(false);
+    setHeldSnapshot(null);
+    setTareOffsetKg(0);
+  };
+
+  const handleToggleHold = () => {
+    if (holdActive) {
+      setHoldActive(false);
+      setHeldSnapshot(null);
+    } else {
+      setHeldSnapshot({ grossKg: scaleGrossKg, tareKg: tareOffsetKg });
+      setHoldActive(true);
+    }
+  };
+
+  const handlePrintFreeWeighTicket = () => {
+    onOpenLabel({
+      title: `Scale Weight Ticket · ${activeScale.name}`,
+      subtitle: `${activeScale.model} (${
+        displayedTareKg > 0
+          ? `Gross ${formatWeight(displayedGrossKg, weightUnit, 3)} / Tare ${formatWeight(displayedTareKg, weightUnit, 3)}`
+          : 'Direct Gross Reading'
+      })`,
+      code: `WT-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}`,
+      batchNumber: checkWeighEnabled && effectiveTargetKg > 0 ? 'CHECK-WEIGH' : 'SCALE-READ',
+      netWeightKg: netScaleKg,
+      targetWeightKg: checkWeighEnabled && effectiveTargetKg > 0 ? effectiveTargetKg : undefined,
+      weightUnit,
+      allergens: [],
+      operator: activeUser.name,
+      timestamp: new Date().toISOString()
+    });
+  };
+
   const handleTogglePause = async () => {
+    if (!targetBatch) return;
     setErrorMsg(null);
     setSaving(true);
     try {
@@ -890,7 +1020,9 @@ export function WeighingTerminal({
   }, [db.lots, selectedRow]);
 
   const activeGhs = (activeMaterial?.ghsHazards ?? []).filter((g) => g !== 'None');
-  const editable = targetBatch.status === 'In Progress' || targetBatch.status === 'Planned';
+  const editable = targetBatch
+    ? targetBatch.status === 'In Progress' || targetBatch.status === 'Planned'
+    : true;
   const canOperateScale = editable && canWeigh;
   const isLotVerified = Boolean(verifiedLotKeys[currentRowKey] || selectedRow?.verified);
 
@@ -904,7 +1036,7 @@ export function WeighingTerminal({
       selectedRow.verified ||
       !inTolerance ||
       saving ||
-      targetBatch.paused ||
+      targetBatch?.paused ||
       activeScale?.calibrationStatus === 'Out of Tolerance'
     ) {
       setAutoAcceptCountdown(null);
@@ -934,7 +1066,7 @@ export function WeighingTerminal({
     selectedRow?.lotId,
     selectedRow?.verified,
     saving,
-    targetBatch.paused,
+    targetBatch?.paused,
     activeScale?.calibrationStatus
   ]);
 
@@ -959,15 +1091,27 @@ export function WeighingTerminal({
     );
   }, [db.scales]);
 
-  const statusText = targetBatch.paused
+  const statusText = targetBatch?.paused
     ? 'STATION PAUSED'
     : activeScale?.calibrationStatus === 'Out of Tolerance'
     ? 'SCALE LOCKED · OUT OF TOLERANCE'
-    : inTolerance
-    ? 'IN TOLERANCE'
-    : isOverdose
-    ? 'OVERDOSE · ABOVE LIMIT'
-    : 'UNDERDOSE · BELOW LIMIT';
+    : holdActive
+    ? 'DISPLAY HELD'
+    : isOverload
+    ? 'OVERLOAD'
+    : hasToleranceTarget
+    ? inTolerance
+      ? 'IN TOLERANCE'
+      : isOverdose
+      ? 'OVERDOSE · ABOVE LIMIT'
+      : 'UNDERDOSE · BELOW LIMIT'
+    : liveLinkInfo.status === 'ok'
+    ? liveLinkInfo.stable
+      ? 'STABLE · LIVE'
+      : 'MOTION · LIVE'
+    : isHardwareScale
+    ? 'SCALE READY'
+    : 'FREE-WEIGH READY';
 
   const totalSumWeighedKg = queueRows.reduce(
     (sum, r) => sum + (r.verified ? r.actualWeighedKg ?? r.allocatedKg : 0),
@@ -975,6 +1119,7 @@ export function WeighingTerminal({
   );
 
   const activeJobOrder = useMemo(() => {
+    if (!targetBatch) return undefined;
     if (targetBatch.jobOrderId) {
       const byId = db.jobOrders.find((j) => j.id === targetBatch.jobOrderId);
       if (byId) return byId;
@@ -983,9 +1128,10 @@ export function WeighingTerminal({
       return db.jobOrders.find((j) => j.jobNumber === targetBatch.jobNumber);
     }
     return undefined;
-  }, [db.jobOrders, targetBatch.jobOrderId, targetBatch.jobNumber]);
+  }, [db.jobOrders, targetBatch]);
 
   const jobOrderBatches = useMemo(() => {
+    if (!targetBatch) return [];
     if (!activeJobOrder) return [targetBatch];
     const matches = db.batches.filter(
       (b) =>
@@ -999,7 +1145,7 @@ export function WeighingTerminal({
 
   const jobOrderTargetKg = activeJobOrder
     ? activeJobOrder.targetTotalQtyKg
-    : targetBatch.targetBatchSizeKg;
+    : targetBatch?.targetBatchSizeKg ?? 0;
 
   const confirmedJobWeighedKg = useMemo(() => {
     let sum = 0;
@@ -1054,10 +1200,23 @@ export function WeighingTerminal({
       setSelectedKey(`${target.batchId}:${target.materialId}:${target.lotId}`);
     }
   };
+  const scaleDecimals = activeScale.readabilityKg < 0.01 ? 3 : 2;
 
   return (
     <div className="space-y-4">
+      {statusBanner && (
+        <div className="px-4 py-2.5 border border-blue-200 bg-blue-50/70 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+          <span>{statusBanner}</span>
+          {!hasConfiguredScales && (
+            <span className="font-mono text-[11px] font-semibold text-[#0047B3]">
+              Built-in Virtual Indicator Active
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Barcode Scanner Bar (plus Campaign/Mode Switcher in PC Monitor) */}
+      {(showBarcodeScanner || !isTouchscreen) && (
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 border border-slate-300 bg-white p-3">
         {!isTouchscreen ? (
           <div className="flex flex-wrap items-center gap-2.5">
@@ -1085,7 +1244,7 @@ export function WeighingTerminal({
               ))}
             </div>
 
-            {weighMode === 'horizontal' && (
+            {weighMode === 'horizontal' && batch && (
               <select
                 value={campaignMaterialId}
                 onChange={(e) => setCampaignMaterialId(e.target.value)}
@@ -1133,9 +1292,10 @@ export function WeighingTerminal({
           </button>
         </form>
       </div>
+      )}
 
       {/* Form+ Smart Automatic Station Strip + Check & Adjust (PC Monitor Only) */}
-      {!isTouchscreen && (
+      {!isTouchscreen && !isFreeWeigh && (
       <div className="flex flex-wrap items-center justify-between gap-3 border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono font-bold text-slate-600 inline-flex items-center gap-1 mr-1">
@@ -1207,7 +1367,7 @@ export function WeighingTerminal({
         </div>
       )}
 
-      {!isTouchscreen && showResizePanel && canOverdoseRecalc && editable && (
+      {!isTouchscreen && targetBatch && showResizePanel && canOverdoseRecalc && editable && (
         <div className="p-4 border-2 border-[#0047B3] bg-blue-50/70 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-display font-bold text-sm text-slate-900">
@@ -1304,51 +1464,64 @@ export function WeighingTerminal({
 
       {/* Full-Width Scale Station + Bottom Component Weigh Queue */}
       <div className="flex flex-col gap-4">
-        {/* Full-Width Scale Station */}
-        {selectedRow ? (
+        {/* Unified Scale Weight Indicator & Weighing Station */}
         <div className="w-full border border-slate-300 bg-white text-slate-900">
-          {/* Guided Step Prompt Bar + Recipe Stepper (Reference 1 & 2) */}
+          {/* Guided Step Prompt Bar OR Free-Weigh Scale Header */}
           <div className="px-5 py-3.5 border-b-2 border-[#003380] bg-[#0047B3] text-white space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                <span className="px-2 py-1 bg-white/15 border border-white/25 rounded text-white font-semibold">
-                  Recipe: {targetBatch.recipeCode}
-                </span>
-                <span className="px-2 py-1 bg-white text-[#0047B3] rounded font-bold">
-                  Batch: {targetBatch.batchNumber}
-                </span>
-                {queueRows.length > 0 && (
-                  <div className="inline-flex items-center gap-1 bg-white/15 border border-white/30 rounded p-0.5">
-                    <button
-                      type="button"
-                      disabled={selectedRowIndex <= 0}
-                      onClick={() => stepToQueueIndex(Math.max(0, selectedRowIndex - 1))}
-                      className="touch-key px-2 py-1 min-h-[34px] rounded bg-white text-[#0047B3] hover:bg-blue-50 disabled:opacity-40"
-                      aria-label="Previous component"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <span className="px-2.5 py-1 bg-emerald-600 text-white font-bold rounded">
-                      {String(selectedRowIndex + 1).padStart(2, '0')} of{' '}
-                      {String(queueRows.length).padStart(2, '0')}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={selectedRowIndex >= queueRows.length - 1}
-                      onClick={() =>
-                        stepToQueueIndex(Math.min(queueRows.length - 1, selectedRowIndex + 1))
-                      }
-                      className="touch-key px-2 py-1 min-h-[34px] rounded bg-white text-[#0047B3] hover:bg-blue-50 disabled:opacity-40"
-                      aria-label="Next component"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
+              {!isFreeWeigh && targetBatch && selectedRow ? (
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                  <span className="px-2 py-1 bg-white/15 border border-white/25 rounded text-white font-semibold">
+                    Recipe: {targetBatch.recipeCode}
+                  </span>
+                  <span className="px-2 py-1 bg-white text-[#0047B3] rounded font-bold">
+                    Batch: {targetBatch.batchNumber}
+                  </span>
+                  {queueRows.length > 0 && (
+                    <div className="inline-flex items-center gap-1 bg-white/15 border border-white/30 rounded p-0.5">
+                      <button
+                        type="button"
+                        disabled={selectedRowIndex <= 0}
+                        onClick={() => stepToQueueIndex(Math.max(0, selectedRowIndex - 1))}
+                        className="touch-key px-2 py-1 min-h-[34px] rounded bg-white text-[#0047B3] hover:bg-blue-50 disabled:opacity-40"
+                        aria-label="Previous component"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <span className="px-2.5 py-1 bg-emerald-600 text-white font-bold rounded">
+                        {String(selectedRowIndex + 1).padStart(2, '0')} of{' '}
+                        {String(queueRows.length).padStart(2, '0')}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={selectedRowIndex >= queueRows.length - 1}
+                        onClick={() =>
+                          stepToQueueIndex(Math.min(queueRows.length - 1, selectedRowIndex + 1))
+                        }
+                        className="touch-key px-2 py-1 min-h-[34px] rounded bg-white text-[#0047B3] hover:bg-blue-50 disabled:opacity-40"
+                        aria-label="Next component"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                  <span className="px-2 py-1 bg-white text-[#0047B3] rounded font-bold">
+                    WEIGHT INDICATOR
+                  </span>
+                  <span className="px-2 py-1 bg-white/15 border border-white/25 rounded text-white">
+                    {activeScale.category}
+                  </span>
+                  <span className="px-2 py-1 bg-white/15 border border-white/25 rounded text-white">
+                    Unit: {weightUnit}
+                  </span>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
-                {selectedRow && (
+                {!isFreeWeigh && selectedRow && (
                   <button
                     type="button"
                     disabled={!canOperateScale}
@@ -1371,9 +1544,13 @@ export function WeighingTerminal({
 
                 <div
                   className={`px-3 py-2 text-xs font-mono font-bold border rounded ${
-                    targetBatch.paused || activeScale?.calibrationStatus === 'Out of Tolerance'
+                    targetBatch?.paused ||
+                    activeScale.calibrationStatus === 'Out of Tolerance' ||
+                    holdActive
                       ? 'border-amber-300 bg-amber-100 text-amber-900'
-                      : inTolerance
+                      : isOverload
+                      ? 'blink-overdose-badge'
+                      : inTolerance || (!hasToleranceTarget && liveLinkInfo.status === 'ok')
                       ? 'border-emerald-300 bg-emerald-100 text-emerald-900'
                       : overdoseAlarm
                       ? 'blink-overdose-badge'
@@ -1389,13 +1566,15 @@ export function WeighingTerminal({
 
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div className="text-lg font-display font-bold text-white">
-                {targetBatch.paused
+                {isTargetJobOnHold
+                  ? 'Job Order On Hold — Release hold from PC App to resume'
+                  : targetBatch?.paused
                   ? 'Weighing Paused — Tap Resume to continue dosing'
-                  : selectedRow
+                  : !isFreeWeigh && selectedRow
                   ? `Fill ${formatWeight(effectiveTargetKg, weightUnit, 3)} · ${selectedRow.materialName}`
-                  : 'All allocated ingredients verified'}
+                  : `${activeScale.name} · Free-Weigh Scale Mode`}
               </div>
-              {selectedRow && (
+              {!isFreeWeigh && selectedRow ? (
                 <div className="flex flex-wrap items-center gap-2 text-xs text-blue-100 font-mono">
                   <span>Trace: {selectedRow.lotCode}</span>
                   <span aria-hidden="true">·</span>
@@ -1403,35 +1582,27 @@ export function WeighingTerminal({
                   <span aria-hidden="true">·</span>
                   <span>Tol ±{selectedRow.tolerancePct}%</span>
                 </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-blue-100 font-mono">
+                  <span>Max {formatWeight(scaleMaxKg, weightUnit, 0)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>d = {formatWeight(activeScale.readabilityKg, weightUnit, 3)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{isHardwareScale ? activeScaleCfg?.protocol : 'Built-in / Simulated'}</span>
+                </div>
               )}
             </div>
           </div>
 
           {/* Direct 1-Tap Scale Selector Strip */}
+          {showScaleSelector && (
           <div className="px-5 py-3 border-b border-slate-200 bg-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-2">
-            {db.scales.length === 0 && (
-              <div className="px-3 py-2 rounded border-2 border-[#0047B3] bg-white text-slate-900 shadow-sm text-left">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold inline-flex items-center gap-1.5">
-                    <Scale className="w-3.5 h-3.5 text-[#0047B3] shrink-0" />
-                    <span>Station Bench Scale</span>
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold text-emerald-700">
-                    BUILT-IN
-                  </span>
-                </div>
-                <div className="font-mono text-[11px] text-slate-500 mt-0.5">
-                  {formatWeightNumber(0.005, weightUnit, 3)}–{formatWeight(60, weightUnit, 0)} · d=
-                  {formatWeight(0.005, weightUnit, 3)}
-                </div>
-              </div>
-            )}
-            {db.scales.map((s) => {
-              const isSelected = activeScale?.id === s.id;
-              const isAuto = autoSelectedScale?.id === s.id;
+            {availableScales.map((s) => {
+              const isSelected = activeScale.id === s.id;
+              const isAuto = autoSelectedScale.id === s.id;
               const isCalOk = s.calibrationStatus === 'Calibrated';
               const sCfg = s.connectionConfig;
-              const isHw = Boolean(sCfg && sCfg.transport !== 'Simulated');
+              const isHw = Boolean(hasConfiguredScales && sCfg && sCfg.transport !== 'Simulated');
               return (
                 <button
                   key={s.id}
@@ -1456,7 +1627,13 @@ export function WeighingTerminal({
                         isCalOk ? 'text-emerald-700' : 'text-red-700'
                       }`}
                     >
-                      {isCalOk ? (isAuto && autoScaleEnabled ? 'AUTO · OK' : 'CAL OK') : 'LOCKED'}
+                      {!hasConfiguredScales
+                        ? 'BUILT-IN'
+                        : isCalOk
+                        ? isAuto && autoScaleEnabled
+                          ? 'AUTO · OK'
+                          : 'CAL OK'
+                        : 'LOCKED'}
                     </span>
                   </div>
                   <div className="font-mono text-[11px] text-slate-500 mt-0.5 flex items-center justify-between gap-2">
@@ -1475,9 +1652,13 @@ export function WeighingTerminal({
               );
             })}
           </div>
+          )}
 
           {/* Individual SOP & Process Instruction Strip */}
-          {selectedRow && (activeSopStep || activeRecipe?.storageInstructions) && (
+          {!isFreeWeigh &&
+            showSopStrip &&
+            selectedRow &&
+            (activeSopStep || activeRecipe?.storageInstructions) && (
             <div className="px-5 py-2.5 border-b border-slate-200 bg-blue-50/50 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 text-slate-800">
                 <FileText className="w-3.5 h-3.5 text-[#0047B3] shrink-0" />
@@ -1490,8 +1671,9 @@ export function WeighingTerminal({
               </div>
               {activeMaterial?.preWeighedBag && (
                 <span className="font-mono text-[11px] font-semibold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded">
-                  Pre-Weighed Supplier Bag Eligible (
-                  {formatWeight(activeMaterial.bagWeightKg ?? 25, weightUnit, 1)}/bag)
+                  Pre-Weighed Supplier {activeMaterial.packingUnit ?? 'Bag'} (
+                  {formatWeight(activeMaterial.bagWeightKg ?? 25, weightUnit, 1)}/
+                  {(activeMaterial.packingUnit ?? 'bag').toLowerCase()})
                 </span>
               )}
             </div>
@@ -1500,10 +1682,10 @@ export function WeighingTerminal({
             <div className="p-5 sm:p-6 space-y-5">
               {/* Dual Touchscreen Instrument Display: Left White IND890 Digital Readout + Right Radial Target Gauge */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-                {/* Left: Crisp White IND890-Style Digital Panel + Linear Tolerance Bar */}
+                {/* Left: Crisp White IND890-Style Digital Panel + Linear Tolerance/Capacity Bar */}
                 <div
                   className={`${showRadialGauge ? 'xl:col-span-7' : 'xl:col-span-12'} h-full border-2 p-5 flex flex-col justify-between gap-4 transition-colors ${
-                    overdoseAlarm
+                    overdoseAlarm || isOverload
                       ? 'blink-overdose-panel'
                       : underdoseAlarm
                       ? 'blink-underdose-panel'
@@ -1515,23 +1697,37 @@ export function WeighingTerminal({
                   {/* Top Digital Weight Row */}
                   <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-slate-200 pb-4">
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2 text-xs text-slate-600">
-                        <span className="font-semibold">Net Scale Readout</span>
-                        <span
-                          className={`font-mono font-bold px-2 py-0.5 rounded border ${
-                            overdoseAlarm
-                              ? 'blink-overdose-badge'
-                              : underdoseAlarm
-                              ? 'blink-underdose-badge'
-                              : inTolerance
-                              ? 'border-emerald-300 bg-emerald-100 text-emerald-800'
-                              : 'border-slate-300 bg-slate-100 text-[#0047B3]'
-                          }`}
-                        >
-                          {variancePct >= 0 ? `+${variancePct.toFixed(2)}%` : `${variancePct.toFixed(2)}%`} (
-                          {netScaleKg - effectiveTargetKg >= 0 ? '+' : ''}
-                          {formatWeight(netScaleKg - effectiveTargetKg, weightUnit, 3)})
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                        <span className="font-semibold">
+                          {displayedTareKg > 0 ? 'Net Scale Readout' : 'Gross Scale Readout'}
                         </span>
+                        <span className="font-mono font-bold px-2 py-0.5 rounded border border-slate-300 bg-slate-100 text-[#0047B3]">
+                          {displayedTareKg > 0 ? 'NET' : 'GROSS'}
+                        </span>
+                        {holdActive && (
+                          <span className="font-mono font-bold px-2 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-900">
+                            HOLD
+                          </span>
+                        )}
+                        {hasToleranceTarget && (
+                          <span
+                            className={`font-mono font-bold px-2 py-0.5 rounded border ${
+                              overdoseAlarm
+                                ? 'blink-overdose-badge'
+                                : underdoseAlarm
+                                ? 'blink-underdose-badge'
+                                : inTolerance
+                                ? 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                                : 'border-slate-300 bg-slate-100 text-[#0047B3]'
+                            }`}
+                          >
+                            {variancePct >= 0
+                              ? `+${variancePct.toFixed(2)}%`
+                              : `${variancePct.toFixed(2)}%`}{' '}
+                            ({netScaleKg - effectiveTargetKg >= 0 ? '+' : ''}
+                            {formatWeight(netScaleKg - effectiveTargetKg, weightUnit, scaleDecimals)})
+                          </span>
+                        )}
                       </div>
                       <div
                         className={`pt-1 font-mono tabular-nums font-bold tracking-tight leading-none whitespace-nowrap ${
@@ -1541,16 +1737,16 @@ export function WeighingTerminal({
                             ? 'text-6xl sm:text-8xl xl:text-[6.25rem]'
                             : 'text-6xl sm:text-7xl xl:text-[5.25rem]'
                         } ${
-                          inTolerance
-                            ? 'text-emerald-700'
-                            : isOverdose
+                          isOverload || isOverdose
                             ? 'text-red-600'
+                            : inTolerance
+                            ? 'text-emerald-700'
                             : isUnderdose
                             ? 'text-amber-700'
                             : 'text-[#0047B3]'
                         }`}
                       >
-                        {formatWeightNumber(netScaleKg, weightUnit, 3)}{' '}
+                        {formatWeightNumber(netScaleKg, weightUnit, scaleDecimals)}{' '}
                         <span
                           className={`font-semibold text-slate-500 ${
                             readoutSize === 'compact'
@@ -1565,190 +1761,294 @@ export function WeighingTerminal({
 
                     <div className="sm:text-right font-mono text-xs text-slate-600 space-y-1 shrink-0">
                       <div className="font-bold text-[#0047B3]">
-                        Max {formatWeight(activeScale?.maxKg ?? 60, weightUnit, 0)}
+                        Max {formatWeight(scaleMaxKg, weightUnit, 0)}
                       </div>
-                      <div>Gross {formatWeight(scaleGrossKg, weightUnit, 3)}</div>
-                      <div>Tare {formatWeight(tareOffsetKg, weightUnit, 3)}</div>
+                      <div>Gross {formatWeight(displayedGrossKg, weightUnit, scaleDecimals)}</div>
+                      <div>Tare {formatWeight(displayedTareKg, weightUnit, scaleDecimals)}</div>
                     </div>
                   </div>
 
-                  {/* IND-Style 2-Column Metrology Spec Grid */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono bg-slate-50 border border-slate-200 p-3.5">
-                    <div className="space-y-1 text-slate-800">
+                  {/* IND-Style Metrology Spec Grid */}
+                  {!isFreeWeigh && selectedRow ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono bg-slate-50 border border-slate-200 p-3.5">
+                      <div className="space-y-1 text-slate-800">
+                        <div>
+                          <span className="text-slate-500">Product:</span>{' '}
+                          <span className="font-semibold text-slate-900">{selectedRow.materialName}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Lot / COA:</span>{' '}
+                          <span className="font-semibold text-slate-900">
+                            {selectedRow.lotCode} · {selectedRow.coaNumber}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Last Result:</span>{' '}
+                          <span className="font-semibold text-slate-900">
+                            {lastVerifiedRow
+                              ? formatWeight(
+                                  lastVerifiedRow.actualWeighedKg ?? lastVerifiedRow.allocatedKg,
+                                  weightUnit,
+                                  3
+                                )
+                              : '—'}
+                          </span>
+                        </div>
+                        {selectedRow.activeContentPct < 100 && (
+                          <button
+                            type="button"
+                            onClick={() => setUsePotencyTarget((v) => !v)}
+                            className={`touch-key mt-1 px-2.5 py-1 text-[11px] font-medium rounded border text-left ${
+                              usePotencyTarget
+                                ? 'bg-[#0047B3] border-[#003380] text-white'
+                                : 'bg-white border-slate-300 text-slate-700'
+                            }`}
+                          >
+                            Potency {selectedRow.activeContentPct}% comp (
+                            {formatWeight(
+                              selectedRow.potencyAdjustedKg ?? selectedRow.allocatedKg,
+                              weightUnit,
+                              3
+                            )}
+                            )
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="space-y-1 text-slate-800 sm:text-right">
+                        <div>
+                          <span className="text-slate-500">Target:</span>{' '}
+                          <span className="font-bold text-slate-900">
+                            {formatWeight(effectiveTargetKg, weightUnit, 3)}
+                          </span>{' '}
+                          <span className="text-slate-500">Items: {queueRows.length}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Min Limit:</span>{' '}
+                          <span className="font-semibold text-slate-900">
+                            {formatWeight(lowerLimitKg, weightUnit, 3)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Max Limit:</span>{' '}
+                          <span className="font-semibold text-slate-900">
+                            {formatWeight(upperLimitKg, weightUnit, 3)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Tol +/-:</span>{' '}
+                          <span className="font-semibold text-slate-900">
+                            {formatWeight(
+                              effectiveTargetKg * (selectedRow.tolerancePct / 100),
+                              weightUnit,
+                              4
+                            )}
+                          </span>{' '}
+                          <span className="text-slate-500">
+                            Σ: {formatWeight(totalSumWeighedKg, weightUnit, 3)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono bg-slate-50 border border-slate-200 p-3.5">
                       <div>
-                        <span className="text-slate-500">Product:</span>{' '}
-                        <span className="font-semibold text-slate-900">{selectedRow.materialName}</span>
+                        <div className="text-[11px] font-sans text-slate-500">Gross Weight</div>
+                        <div className="font-semibold text-slate-900 mt-0.5">
+                          {formatWeight(displayedGrossKg, weightUnit, scaleDecimals)}
+                        </div>
                       </div>
                       <div>
-                        <span className="text-slate-500">Lot / COA:</span>{' '}
-                        <span className="font-semibold text-slate-900">
-                          {selectedRow.lotCode} · {selectedRow.coaNumber}
-                        </span>
+                        <div className="text-[11px] font-sans text-slate-500">Tare Offset</div>
+                        <div className="font-semibold text-slate-900 mt-0.5">
+                          {formatWeight(displayedTareKg, weightUnit, scaleDecimals)}
+                        </div>
                       </div>
                       <div>
-                        <span className="text-slate-500">Last Result:</span>{' '}
-                        <span className="font-semibold text-slate-900">
-                          {lastVerifiedRow
-                            ? formatWeight(
-                                lastVerifiedRow.actualWeighedKg ?? lastVerifiedRow.allocatedKg,
-                                weightUnit,
-                                3
-                              )
-                            : '—'}
-                        </span>
+                        <div className="text-[11px] font-sans text-slate-500">Readability (d)</div>
+                        <div className="font-semibold text-slate-900 mt-0.5">
+                          {formatWeight(activeScale.readabilityKg, weightUnit, 3)}
+                        </div>
                       </div>
-                      {selectedRow.activeContentPct < 100 && (
-                        <button
-                          type="button"
-                          onClick={() => setUsePotencyTarget((v) => !v)}
-                          className={`touch-key mt-1 px-2.5 py-1 text-[11px] font-medium rounded border text-left ${
-                            usePotencyTarget
-                              ? 'bg-[#0047B3] border-[#003380] text-white'
-                              : 'bg-white border-slate-300 text-slate-700'
+                      <div>
+                        <div className="text-[11px] font-sans text-slate-500">Capacity Used</div>
+                        <div
+                          className={`font-semibold mt-0.5 ${
+                            isOverload
+                              ? 'text-red-700'
+                              : capacityPct > 85
+                              ? 'text-amber-700'
+                              : 'text-[#0047B3]'
                           }`}
                         >
-                          Potency {selectedRow.activeContentPct}% comp (
-                          {formatWeight(
-                            selectedRow.potencyAdjustedKg ?? selectedRow.allocatedKg,
-                            weightUnit,
-                            3
-                          )}
-                          )
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="space-y-1 text-slate-800 sm:text-right">
-                      <div>
-                        <span className="text-slate-500">Target:</span>{' '}
-                        <span className="font-bold text-slate-900">
-                          {formatWeight(effectiveTargetKg, weightUnit, 3)}
-                        </span>{' '}
-                        <span className="text-slate-500">Items: {queueRows.length}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-500">Min Limit:</span>{' '}
-                        <span className="font-semibold text-slate-900">
-                          {formatWeight(lowerLimitKg, weightUnit, 3)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-slate-500">Max Limit:</span>{' '}
-                        <span className="font-semibold text-slate-900">
-                          {formatWeight(upperLimitKg, weightUnit, 3)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-slate-500">Tol +/-:</span>{' '}
-                        <span className="font-semibold text-slate-900">
-                          {formatWeight(
-                            effectiveTargetKg * (selectedRow.tolerancePct / 100),
-                            weightUnit,
-                            4
-                          )}
-                        </span>{' '}
-                        <span className="text-slate-500">
-                          Σ: {formatWeight(totalSumWeighedKg, weightUnit, 3)}
-                        </span>
+                          {capacityPct.toFixed(1)}%
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
 
-                  {/* Linear Segmented Tolerance Bar & 3-Zone Blinking Annunciator */}
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-3 gap-2 text-center font-mono text-xs font-bold">
-                      <div
-                        className={`py-1.5 px-2 border rounded transition-colors ${
-                          underdoseAlarm
-                            ? 'blink-underdose-badge'
-                            : 'border-slate-300 bg-slate-100 text-slate-400'
-                        }`}
-                      >
-                        UNDERDOSE &lt; {formatWeight(lowerLimitKg, weightUnit, 3)}
-                      </div>
-                      <div
-                        className={`py-1.5 px-2 border rounded transition-colors ${
-                          alarmActive && inTolerance
-                            ? 'border-emerald-700 bg-emerald-600 text-white'
-                            : 'border-slate-300 bg-slate-100 text-slate-400'
-                        }`}
-                      >
-                        IN TOLERANCE
-                      </div>
-                      <div
-                        className={`py-1.5 px-2 border rounded transition-colors ${
-                          overdoseAlarm
-                            ? 'blink-overdose-badge'
-                            : 'border-slate-300 bg-slate-100 text-slate-400'
-                        }`}
-                      >
-                        OVERDOSE &gt; {formatWeight(upperLimitKg, weightUnit, 3)}
-                      </div>
-                    </div>
-
-                    <div className="relative h-8 bg-slate-200 border border-slate-300 overflow-hidden">
-                      {underdoseAlarm && (
+                  {/* Bottom Linear Bar: 3-Zone Tolerance Bar OR Scale Load Capacity Bar */}
+                  {hasToleranceTarget ? (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-3 gap-2 text-center font-mono text-xs font-bold">
                         <div
-                          className="absolute top-0 bottom-0 left-0 bg-amber-400/35 blink-alarm-indicator"
-                          style={{ width: '30%' }}
-                        />
-                      )}
-                      <div
-                        className="absolute top-0 bottom-0 bg-emerald-100 border-x-2 border-emerald-600"
-                        style={{ left: '30%', width: '40%' }}
-                      />
-                      {overdoseAlarm && (
+                          className={`py-1.5 px-2 border rounded transition-colors ${
+                            underdoseAlarm
+                              ? 'blink-underdose-badge'
+                              : 'border-slate-300 bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          {isFreeWeigh ? 'UNDER' : 'UNDERDOSE'} &lt;{' '}
+                          {formatWeight(lowerLimitKg, weightUnit, scaleDecimals)}
+                        </div>
                         <div
-                          className="absolute top-0 bottom-0 right-0 bg-red-500/35 blink-alarm-indicator"
-                          style={{ left: '70%' }}
-                        />
-                      )}
-                      <div className="absolute top-0 bottom-0 left-1/2 w-0.5 bg-slate-900" />
-                      <div
-                        className={`absolute top-0 bottom-0 w-3 transition-all duration-150 ${
-                          inTolerance
-                            ? 'bg-emerald-600'
-                            : isOverdose
-                            ? `bg-red-600 ${overdoseAlarm ? 'blink-alarm-indicator' : ''}`
-                            : `bg-amber-600 ${underdoseAlarm ? 'blink-alarm-indicator' : ''}`
-                        }`}
-                        style={{ left: `calc(${gaugePct}% - 6px)` }}
-                      />
-                    </div>
+                          className={`py-1.5 px-2 border rounded transition-colors ${
+                            alarmActive && inTolerance
+                              ? 'border-emerald-700 bg-emerald-600 text-white'
+                              : 'border-slate-300 bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          IN TOLERANCE
+                        </div>
+                        <div
+                          className={`py-1.5 px-2 border rounded transition-colors ${
+                            overdoseAlarm
+                              ? 'blink-overdose-badge'
+                              : 'border-slate-300 bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          {isFreeWeigh ? 'OVER' : 'OVERDOSE'} &gt;{' '}
+                          {formatWeight(upperLimitKg, weightUnit, scaleDecimals)}
+                        </div>
+                      </div>
 
-                    {overdoseAlarm && (
-                      <div className="text-xs font-mono font-bold text-red-700">
-                        OVERDOSE: Remove {formatWeight(netScaleKg - upperLimitKg, weightUnit, 3)} to re-enter tolerance
+                      <div className="relative h-8 bg-slate-200 border border-slate-300 overflow-hidden">
+                        {underdoseAlarm && (
+                          <div
+                            className="absolute top-0 bottom-0 left-0 bg-amber-400/35 blink-alarm-indicator"
+                            style={{ width: '30%' }}
+                          />
+                        )}
+                        <div
+                          className="absolute top-0 bottom-0 bg-emerald-100 border-x-2 border-emerald-600"
+                          style={{ left: '30%', width: '40%' }}
+                        />
+                        {overdoseAlarm && (
+                          <div
+                            className="absolute top-0 bottom-0 right-0 bg-red-500/35 blink-alarm-indicator"
+                            style={{ left: '70%' }}
+                          />
+                        )}
+                        <div className="absolute top-0 bottom-0 left-1/2 w-0.5 bg-slate-900" />
+                        <div
+                          className={`absolute top-0 bottom-0 w-3 transition-all duration-150 ${
+                            inTolerance
+                              ? 'bg-emerald-600'
+                              : isOverdose
+                              ? `bg-red-600 ${overdoseAlarm ? 'blink-alarm-indicator' : ''}`
+                              : `bg-amber-600 ${underdoseAlarm ? 'blink-alarm-indicator' : ''}`
+                          }`}
+                          style={{ left: `calc(${gaugePct}% - 6px)` }}
+                        />
                       </div>
-                    )}
-                    {underdoseAlarm && (
-                      <div className="text-xs font-mono font-bold text-amber-800">
-                        UNDERDOSE: Add {formatWeight(lowerLimitKg - netScaleKg, weightUnit, 3)} to reach min tolerance
+
+                      {overdoseAlarm && !isFreeWeigh && (
+                        <div className="text-xs font-mono font-bold text-red-700">
+                          OVERDOSE: Remove {formatWeight(netScaleKg - upperLimitKg, weightUnit, 3)} to re-enter tolerance
+                        </div>
+                      )}
+                      {underdoseAlarm && !isFreeWeigh && (
+                        <div className="text-xs font-mono font-bold text-amber-800">
+                          UNDERDOSE: Add {formatWeight(lowerLimitKg - netScaleKg, weightUnit, 3)} to reach min tolerance
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs font-mono text-slate-600">
+                        <span>Scale Load Capacity</span>
+                        <span>
+                          {formatWeight(displayedGrossKg, weightUnit, scaleDecimals)} /{' '}
+                          {formatWeight(scaleMaxKg, weightUnit, 0)}
+                        </span>
                       </div>
-                    )}
-                  </div>
+                      <div className="relative h-7 bg-slate-200 border border-slate-300 overflow-hidden">
+                        <div
+                          className={`absolute top-0 bottom-0 left-0 transition-all duration-150 ${
+                            isOverload
+                              ? 'bg-red-600 blink-alarm-indicator'
+                              : capacityPct > 85
+                              ? 'bg-amber-500'
+                              : 'bg-[#0047B3]'
+                          }`}
+                          style={{ width: `${capacityPct}%` }}
+                        />
+                      </div>
+                      {isOverload && (
+                        <div className="text-xs font-mono font-bold text-red-700 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                          <span>
+                            OVERLOAD: Weight exceeds scale max capacity of{' '}
+                            {formatWeight(scaleMaxKg, weightUnit, 0)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                {/* Right: Circular Radial Target Dial (Reference 2) */}
+                {/* Right: Circular Radial Target OR Capacity Dial */}
                 {showRadialGauge && (
                   <div className="xl:col-span-5 flex flex-col">
-                    <RadialTargetGauge
-                      targetKg={effectiveTargetKg}
-                      actualKg={netScaleKg}
-                      lowerLimitKg={lowerLimitKg}
-                      upperLimitKg={upperLimitKg}
-                      tolerancePct={selectedRow.tolerancePct}
-                      inTolerance={inTolerance}
-                      isOverdose={isOverdose}
-                      isUnderdose={isUnderdose}
-                      overdoseAlarm={overdoseAlarm}
-                      underdoseAlarm={underdoseAlarm}
-                      sku={selectedRow.sku}
-                      materialName={selectedRow.materialName}
-                      stage={selectedRow.stage}
-                      scaleCategory={activeScale?.category ?? 'Bench Scale'}
-                      weightUnit={weightUnit}
-                    />
+                    {!isFreeWeigh && selectedRow ? (
+                      <RadialTargetGauge
+                        targetKg={effectiveTargetKg}
+                        actualKg={netScaleKg}
+                        lowerLimitKg={lowerLimitKg}
+                        upperLimitKg={upperLimitKg}
+                        tolerancePct={selectedRow.tolerancePct}
+                        inTolerance={inTolerance}
+                        isOverdose={isOverdose}
+                        isUnderdose={isUnderdose}
+                        overdoseAlarm={overdoseAlarm}
+                        underdoseAlarm={underdoseAlarm}
+                        sku={selectedRow.sku}
+                        materialName={selectedRow.materialName}
+                        stage={selectedRow.stage}
+                        scaleCategory={activeScale.category}
+                        weightUnit={weightUnit}
+                      />
+                    ) : checkWeighEnabled && effectiveTargetKg > 0 ? (
+                      <RadialTargetGauge
+                        targetKg={effectiveTargetKg}
+                        actualKg={netScaleKg}
+                        lowerLimitKg={lowerLimitKg}
+                        upperLimitKg={upperLimitKg}
+                        tolerancePct={tolerancePct}
+                        inTolerance={inTolerance}
+                        isOverdose={isOverdose}
+                        isUnderdose={isUnderdose}
+                        overdoseAlarm={isOverdose}
+                        underdoseAlarm={isUnderdose}
+                        sku="CHECK"
+                        materialName="Check-Weigh Target"
+                        stage="Free-Weigh Scale"
+                        scaleCategory={activeScale.category}
+                        weightUnit={weightUnit}
+                      />
+                    ) : (
+                      <RadialCapacityGauge
+                        netKg={netScaleKg}
+                        grossKg={displayedGrossKg}
+                        tareKg={displayedTareKg}
+                        maxKg={scaleMaxKg}
+                        readabilityKg={activeScale.readabilityKg}
+                        scaleName={activeScale.name}
+                        scaleCategory={activeScale.category}
+                        weightUnit={weightUnit}
+                        isOverload={isOverload}
+                      />
+                    )}
                   </div>
                 )}
               </div>
@@ -1788,7 +2088,7 @@ export function WeighingTerminal({
                           <div className="flex items-center gap-2 shrink-0">
                             <button
                               type="button"
-                              disabled={readingHardware || targetBatch.paused}
+                              disabled={readingHardware || Boolean(targetBatch?.paused)}
                               onClick={handleReadHardwareOnce}
                               className="touch-key px-3 py-1.5 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40"
                             >
@@ -1796,7 +2096,7 @@ export function WeighingTerminal({
                             </button>
                             <button
                               type="button"
-                              disabled={targetBatch.paused}
+                              disabled={Boolean(targetBatch?.paused)}
                               onClick={() => setAutoPollHardware((v) => !v)}
                               className={`touch-key px-3 py-1.5 text-xs font-semibold rounded border inline-flex items-center gap-1.5 ${
                                 autoPollHardware
@@ -1828,338 +2128,462 @@ export function WeighingTerminal({
                     </div>
                   )}
 
-                  {/* Standalone Job Order Total Weight & Live Accumulation Bar (Outside Dosing Panel) */}
-                  <div className="bg-white border border-slate-300 p-3.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="font-semibold text-slate-900">
-                          {activeJobOrder
-                            ? `Job Order ${activeJobOrder.jobNumber}`
-                            : `Batch ${targetBatch.batchNumber}`}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          ({jobOrderBatches.length} batch{jobOrderBatches.length === 1 ? '' : 'es'})
-                        </span>
+                  {/* Job Order Total Weight & Live Accumulation Bar (Batch Weighing Only) */}
+                  {!isFreeWeigh && targetBatch && selectedRow && showJobOrderProgress && (
+                    <div className="bg-white border border-slate-300 p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-semibold text-slate-900">
+                            {activeJobOrder
+                              ? `Job Order ${activeJobOrder.jobNumber}`
+                              : `Batch ${targetBatch.batchNumber}`}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            ({jobOrderBatches.length} batch{jobOrderBatches.length === 1 ? '' : 'es'})
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono tabular-nums text-slate-700">
+                          <span className="text-slate-500">Job Target:</span>{' '}
+                          <span className="font-bold text-slate-900">
+                            {formatWeight(jobOrderTargetKg, weightUnit, 2)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="text-xs font-mono tabular-nums text-slate-700">
-                        <span className="text-slate-500">Job Target:</span>{' '}
-                        <span className="font-bold text-slate-900">
-                          {formatWeight(jobOrderTargetKg, weightUnit, 2)}
-                        </span>
-                      </div>
-                    </div>
 
-                    <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
-                      <div>
-                        <div className="text-[11px] font-sans text-slate-500">Accumulated</div>
-                        <div
-                          className={`text-sm font-bold ${
-                            liveProjectedAccumulatedKg >= jobOrderTargetKg
-                              ? 'text-emerald-700'
-                              : 'text-[#0047B3]'
-                          }`}
-                        >
-                          {formatWeight(liveProjectedAccumulatedKg, weightUnit, 3)}
+                      <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500">Accumulated</div>
+                          <div
+                            className={`text-sm font-bold ${
+                              liveProjectedAccumulatedKg >= jobOrderTargetKg
+                                ? 'text-emerald-700'
+                                : 'text-[#0047B3]'
+                            }`}
+                          >
+                            {formatWeight(liveProjectedAccumulatedKg, weightUnit, 3)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-sans text-slate-500">Confirmed</div>
+                          <div className="text-sm font-semibold text-slate-800">
+                            {formatWeight(confirmedJobWeighedKg, weightUnit, 3)}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[11px] font-sans text-slate-500">
+                            {jobOverTargetKg > 0 ? 'Over Target' : 'Remaining'}
+                          </div>
+                          <div
+                            className={`text-sm font-semibold ${
+                              jobOverTargetKg > 0
+                                ? 'text-amber-700'
+                                : jobRemainingKg === 0
+                                ? 'text-emerald-700'
+                                : 'text-slate-800'
+                            }`}
+                          >
+                            {jobOverTargetKg > 0
+                              ? `+${formatWeight(jobOverTargetKg, weightUnit, 3)}`
+                              : formatWeight(jobRemainingKg, weightUnit, 3)}
+                          </div>
                         </div>
                       </div>
-                      <div>
-                        <div className="text-[11px] font-sans text-slate-500">Confirmed</div>
-                        <div className="text-sm font-semibold text-slate-800">
-                          {formatWeight(confirmedJobWeighedKg, weightUnit, 3)}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[11px] font-sans text-slate-500">
-                          {jobOverTargetKg > 0 ? 'Over Target' : 'Remaining'}
-                        </div>
-                        <div
-                          className={`text-sm font-semibold ${
-                            jobOverTargetKg > 0
-                              ? 'text-amber-700'
-                              : jobRemainingKg === 0
-                              ? 'text-emerald-700'
-                              : 'text-slate-800'
-                          }`}
-                        >
-                          {jobOverTargetKg > 0
-                            ? `+${formatWeight(jobOverTargetKg, weightUnit, 3)}`
-                            : formatWeight(jobRemainingKg, weightUnit, 3)}
-                        </div>
-                      </div>
-                    </div>
 
-                    <div className="relative h-7 w-full bg-slate-200 rounded-sm overflow-hidden border border-slate-300">
-                      <div
-                        className={`absolute top-0 bottom-0 left-0 transition-all duration-150 ${
-                          confirmedJobWeighedKg >= jobOrderTargetKg
-                            ? 'bg-emerald-600'
-                            : 'bg-[#0047B3]'
-                        }`}
-                        style={{ width: `${jobConfirmedPct}%` }}
-                      />
-                      {jobLiveTotalPct > jobConfirmedPct && (
+                      <div className="relative h-7 w-full bg-slate-200 rounded-sm overflow-hidden border border-slate-300">
                         <div
-                          className="absolute top-0 bottom-0 bg-sky-400 transition-all duration-150"
-                          style={{
-                            left: `${jobConfirmedPct}%`,
-                            width: `${Math.max(0, jobLiveTotalPct - jobConfirmedPct)}%`
-                          }}
+                          className={`absolute top-0 bottom-0 left-0 transition-all duration-150 ${
+                            confirmedJobWeighedKg >= jobOrderTargetKg
+                              ? 'bg-emerald-600'
+                              : 'bg-[#0047B3]'
+                          }`}
+                          style={{ width: `${jobConfirmedPct}%` }}
                         />
+                        {jobLiveTotalPct > jobConfirmedPct && (
+                          <div
+                            className="absolute top-0 bottom-0 bg-sky-400 transition-all duration-150"
+                            style={{
+                              left: `${jobConfirmedPct}%`,
+                              width: `${Math.max(0, jobLiveTotalPct - jobConfirmedPct)}%`
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600">
+                        <span>
+                          {jobProgressRawPct.toFixed(1)}% of Job Order Target
+                          {!selectedRow.verified && netScaleKg > 0
+                            ? ` (incl. +${formatWeight(netScaleKg, weightUnit, 3)} on scale)`
+                            : ''}
+                        </span>
+                        <span>
+                          Batch {targetBatch.batchNumber}: {formatWeight(totalSumWeighedKg, weightUnit, 3)} /{' '}
+                          {formatWeight(targetBatch.targetBatchSizeKg, weightUnit, 2)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Check-Weigh Target Strip (Free-Weigh / Standalone Scale Mode) */}
+                  {isFreeWeigh && (
+                    <div className="p-3.5 border border-slate-300 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setCheckWeighEnabled((v) => !v)}
+                        className={`touch-key inline-flex items-center gap-2 px-3.5 py-2 font-semibold rounded border ${
+                          checkWeighEnabled
+                            ? 'bg-[#0047B3] border-[#003380] text-white'
+                            : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Target className="w-4 h-4 shrink-0" />
+                        <span>Check-Weigh Target: {checkWeighEnabled ? 'ON' : 'OFF'}</span>
+                      </button>
+
+                      {checkWeighEnabled && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="text-slate-700 font-medium">
+                            Target ({weightUnit}):
+                          </label>
+                          <input
+                            type="number"
+                            min="0.001"
+                            step={weightUnit === 'g' ? '1' : '0.1'}
+                            value={targetWeightInput}
+                            onChange={(e) => setTargetWeightInput(e.target.value)}
+                            className="touch-key w-28 px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded text-slate-900"
+                          />
+                          <label className="text-slate-700 font-medium ml-1">Tol:</label>
+                          <select
+                            value={tolerancePct}
+                            onChange={(e) => setTolerancePct(Number(e.target.value))}
+                            className="touch-key px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded text-slate-900"
+                          >
+                            {[0.5, 1, 2, 5].map((pct) => (
+                              <option key={pct} value={pct}>
+                                ±{pct}%
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       )}
                     </div>
+                  )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600">
-                      <span>
-                        {jobProgressRawPct.toFixed(1)}% of Job Order Target
-                        {!selectedRow.verified && netScaleKg > 0
-                          ? ` (incl. +${formatWeight(netScaleKg, weightUnit, 3)} on scale)`
-                          : ''}
-                      </span>
-                      <span>
-                        Batch {targetBatch.batchNumber}: {formatWeight(totalSumWeighedKg, weightUnit, 3)} /{' '}
-                        {formatWeight(targetBatch.targetBatchSizeKg, weightUnit, 2)}
-                      </span>
-                    </div>
-                  </div>
+                  {/* Essential Scale Function Keys (Always available even when dosing slider/keypad are hidden) */}
+                  <div className="p-3 border border-slate-300 bg-slate-50 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(targetBatch?.paused)}
+                      onClick={handleScaleZero}
+                      className="touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <svg
+                        viewBox="0 0 26 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="w-5 h-3.5 shrink-0 text-slate-700"
+                        aria-hidden="true"
+                      >
+                        <path d="M1 8h5m0 0-2-2m2 2-2 2" />
+                        <rect x="9.5" y="3" width="7" height="10" rx="3.5" />
+                        <path d="M25 8h-5m0 0 2-2m-2 2 2 2" />
+                      </svg>
+                      <span>Zero</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(targetBatch?.paused)}
+                      onClick={handleScaleTare}
+                      className="touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <svg
+                        viewBox="0 0 26 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="w-5 h-3.5 shrink-0 text-slate-700"
+                        aria-hidden="true"
+                      >
+                        <path d="M1 8h5m0 0-2-2m2 2-2 2" />
+                        <path d="M9.5 3.5h7M13 3.5v9" />
+                        <path d="M25 8h-5m0 0 2-2m-2 2 2 2" />
+                      </svg>
+                      <span>Tare</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tareOffsetKg <= 0 || Boolean(targetBatch?.paused)}
+                      onClick={handleClearTare}
+                      className="touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Clear Tare</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleHold}
+                      className={`touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded border whitespace-nowrap ${
+                        holdActive
+                          ? 'bg-amber-600 border-amber-700 text-white'
+                          : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
+                      }`}
+                    >
+                      {holdActive ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                      <span>{holdActive ? 'Release Hold' : 'Hold Display'}</span>
+                    </button>
 
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-                    {/* Left: Scale-Adaptive Dosing Keys + Hardware Controls */}
-                    <div className="lg:col-span-7 flex flex-col justify-between gap-3 border border-slate-300 bg-slate-50 p-4">
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between text-xs text-slate-600">
-                          <span className="font-medium">Load Cell Dosing Control</span>
-                        <span className="font-mono font-semibold text-slate-800">
-                          Readability d = {formatWeight(activeScale?.readabilityKg ?? 0.005, weightUnit, 3)}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={Math.max(5, Math.round(effectiveTargetKg * 1.25 * 100) / 100)}
-                        step={activeScale?.readabilityKg ?? 0.005}
-                        value={scaleGrossKg}
-                        disabled={targetBatch.paused}
-                        onChange={(e) => {
-                          setScaleGrossKg(Number(e.target.value));
-                          setHasWeightActivity(true);
-                        }}
-                        className="w-full h-3 accent-[#0047B3] cursor-pointer"
-                      />
-
-                      <div className="grid grid-cols-3 gap-2 text-xs font-mono">
-                        {stepDeltas.map((delta) => (
-                          <button
-                            key={delta}
-                            type="button"
-                            disabled={targetBatch.paused}
-                            onClick={() => {
-                              setScaleGrossKg((prev) =>
-                                Math.max(0, Math.round((prev + delta) * 1000) / 1000)
-                              );
-                              setHasWeightActivity(true);
-                            }}
-                            className="touch-key py-3 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold disabled:opacity-40"
-                          >
-                            {delta > 0 ? `+${formatWeight(delta, weightUnit, 3)}` : formatWeight(delta, weightUnit, 3)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Hardware Function Keys */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200">
-                      <button
-                        type="button"
-                        disabled={targetBatch.paused}
-                        onClick={handleScaleZero}
-                        className="touch-key inline-flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <svg
-                          viewBox="0 0 26 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          className="w-5 h-3.5 shrink-0 text-slate-700"
-                          aria-hidden="true"
-                        >
-                          <path d="M1 8h5m0 0-2-2m2 2-2 2" />
-                          <rect x="9.5" y="3" width="7" height="10" rx="3.5" />
-                          <path d="M25 8h-5m0 0 2-2m-2 2 2 2" />
-                        </svg>
-                        <span>Zero</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={targetBatch.paused}
-                        onClick={handleScaleTare}
-                        className="touch-key inline-flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-semibold bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-800 disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <svg
-                          viewBox="0 0 26 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          className="w-5 h-3.5 shrink-0 text-slate-700"
-                          aria-hidden="true"
-                        >
-                          <path d="M1 8h5m0 0-2-2m2 2-2 2" />
-                          <path d="M9.5 3.5h7M13 3.5v9" />
-                          <path d="M25 8h-5m0 0 2-2m-2 2 2 2" />
-                        </svg>
-                        <span>Tare</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={targetBatch.paused}
-                        onClick={() => {
-                          setScaleGrossKg(effectiveTargetKg + tareOffsetKg);
-                          setHasWeightActivity(true);
-                        }}
-                        className="touch-key px-3 py-3 text-xs font-semibold bg-blue-50 hover:bg-blue-100 border border-[#0047B3]/40 rounded text-[#0047B3] disabled:opacity-40"
-                      >
-                        Auto-Target
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={handleTogglePause}
-                        className={`touch-key inline-flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-semibold border rounded ${
-                          targetBatch.paused
-                            ? 'bg-amber-600 border-amber-700 text-white'
-                            : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
-                        }`}
-                      >
-                        {targetBatch.paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                        <span>{targetBatch.paused ? 'Resume' : 'Pause'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={
-                          targetBatch.paused ||
-                          saving ||
-                          !(netScaleKg > 0 && netScaleKg < selectedRow.allocatedKg)
-                        }
-                        onClick={() => setShowPartialPanel((v) => !v)}
-                        className="touch-key inline-flex items-center justify-center gap-1.5 px-3 py-3 text-xs font-semibold bg-white hover:bg-blue-50 border border-slate-300 rounded text-[#0047B3] disabled:opacity-35 sm:col-span-2"
-                      >
-                        <Split className="w-4 h-4" />
-                        <span>Partial Split Lot</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Right: On-Screen Touch Numpad */}
-                  <div className="lg:col-span-5 border border-slate-300 bg-slate-50 p-4 flex flex-col justify-between gap-2.5">
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-300 rounded">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`text-[11px] font-mono font-semibold ${
-                            keypadLocked ? 'text-amber-700' : 'text-slate-500'
-                          }`}
-                        >
-                          {keypadLocked ? 'KEYPAD LOCKED' : `KEYPAD ${weightUnit.toUpperCase()}`}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className={`font-mono tabular-nums text-lg font-bold ${
-                            keypadLocked ? 'text-slate-400' : 'text-[#0047B3]'
-                          }`}
-                        >
-                          {keypadLocked
-                            ? '—'
-                            : keypadBuffer || formatWeightNumber(netScaleKg, weightUnit, 3)}
-                        </span>
+                    {!isFreeWeigh && targetBatch && selectedRow ? (
+                      <>
                         <button
                           type="button"
-                          onClick={toggleKeypadLock}
-                          title={
-                            keypadLocked
-                              ? 'Unlock manual keypad entry'
-                              : 'Lock keypad to require live scale weighing'
-                          }
-                          className={`touch-key inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded border whitespace-nowrap ${
-                            keypadLocked
-                              ? 'bg-amber-600 hover:bg-amber-700 border-amber-700 text-white'
-                              : 'bg-slate-100 hover:bg-amber-50 border-slate-300 text-slate-800'
+                          disabled={targetBatch.paused}
+                          onClick={() => {
+                            setHoldActive(false);
+                            setHeldSnapshot(null);
+                            setScaleGrossKg(effectiveTargetKg + tareOffsetKg);
+                            setHasWeightActivity(true);
+                          }}
+                          className="touch-key px-3.5 py-2.5 text-xs font-semibold bg-blue-50 hover:bg-blue-100 border border-[#0047B3]/40 rounded text-[#0047B3] disabled:opacity-40 whitespace-nowrap"
+                        >
+                          Auto-Target
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || isTargetJobOnHold}
+                          onClick={handleTogglePause}
+                          className={`touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold border rounded whitespace-nowrap disabled:opacity-50 ${
+                            isTargetJobOnHold
+                              ? 'bg-red-100 border-red-400 text-red-800'
+                              : targetBatch.paused
+                              ? 'bg-amber-600 border-amber-700 text-white'
+                              : 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
                           }`}
                         >
-                          {keypadLocked ? (
-                            <>
-                              <Unlock className="w-3.5 h-3.5" />
-                              <span>Unlock</span>
-                            </>
+                          {isTargetJobOnHold ? (
+                            <Lock className="w-4 h-4" />
+                          ) : targetBatch.paused ? (
+                            <Play className="w-4 h-4" />
                           ) : (
-                            <>
-                              <Lock className="w-3.5 h-3.5" />
-                              <span>Lock</span>
-                            </>
+                            <Pause className="w-4 h-4" />
                           )}
+                          <span>
+                            {isTargetJobOnHold
+                              ? 'On Hold'
+                              : targetBatch.paused
+                              ? 'Resume'
+                              : 'Pause'}
+                          </span>
                         </button>
-                      </div>
-                    </div>
-
-                    {keypadLocked && (
-                      <div className="px-2.5 py-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded flex items-center gap-1.5">
-                        <Lock className="w-3.5 h-3.5 shrink-0" />
-                        <span>Manual number entry locked. Weigh material on scale.</span>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-3 gap-2 font-mono text-sm font-semibold">
-                      {['7', '8', '9', '4', '5', '6', '1', '2', '3', '.', '0', 'BACK'].map((k) => (
                         <button
-                          key={k}
                           type="button"
-                          disabled={targetBatch.paused || keypadLocked}
-                          onClick={() => handleKeypadPress(k)}
-                          className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 flex items-center justify-center disabled:opacity-40"
+                          disabled={
+                            targetBatch.paused ||
+                            saving ||
+                            !(netScaleKg > 0 && netScaleKg < selectedRow.allocatedKg)
+                          }
+                          onClick={() => setShowPartialPanel((v) => !v)}
+                          className="touch-key inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold bg-white hover:bg-blue-50 border border-slate-300 rounded text-[#0047B3] disabled:opacity-35 whitespace-nowrap"
                         >
-                          {k === 'BACK' ? <Delete className="w-4 h-4" /> : k}
+                          <Split className="w-4 h-4" />
+                          <span>Partial Split Lot</span>
                         </button>
-                      ))}
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-xs font-semibold">
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        disabled={targetBatch.paused || keypadLocked}
-                        onClick={() => handleKeypadPress('CLR')}
-                        className="touch-key py-2.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-700 disabled:opacity-40"
+                        onClick={handlePrintFreeWeighTicket}
+                        className="touch-key inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold bg-[#0047B3] hover:bg-[#003380] border border-[#003380] rounded text-white whitespace-nowrap ml-auto"
                       >
-                        Clear
+                        <Printer className="w-4 h-4" />
+                        <span>Print Ticket</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={targetBatch.paused || keypadLocked || !keypadBuffer}
-                        onClick={() => handleKeypadPress('APPLY')}
-                        className="touch-key py-2.5 bg-[#0047B3] hover:bg-[#003994] border border-[#003380] rounded text-white disabled:opacity-40"
-                      >
-                        Apply Weight
-                      </button>
-                    </div>
+                    )}
                   </div>
-                </div>
+
+                  {/* Optional Load Cell Dosing Slider + Manual Touch Numpad */}
+                  {(showLoadCellControls || showManualKeypad) && (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+                      {showLoadCellControls && (
+                        <div
+                          className={`${
+                            showManualKeypad ? 'lg:col-span-7' : 'lg:col-span-12'
+                          } flex flex-col justify-between gap-3 border border-slate-300 bg-slate-50 p-4`}
+                        >
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between text-xs text-slate-600">
+                              <span className="font-medium">Load Cell Dosing Control</span>
+                              <span className="font-mono font-semibold text-slate-800">
+                                Readability d = {formatWeight(activeScale?.readabilityKg ?? 0.005, weightUnit, 3)}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={
+                                effectiveTargetKg > 0
+                                  ? Math.max(5, Math.round(effectiveTargetKg * 1.25 * 100) / 100)
+                                  : Math.max(10, Math.min(250, scaleMaxKg))
+                              }
+                              step={activeScale?.readabilityKg ?? 0.005}
+                              value={scaleGrossKg}
+                              disabled={Boolean(targetBatch?.paused)}
+                              onChange={(e) => {
+                                setHoldActive(false);
+                                setHeldSnapshot(null);
+                                setScaleGrossKg(Number(e.target.value));
+                                setHasWeightActivity(true);
+                              }}
+                              className="w-full h-3 accent-[#0047B3] cursor-pointer"
+                            />
+
+                            <div className="grid grid-cols-3 gap-2 text-xs font-mono">
+                              {stepDeltas.map((delta) => (
+                                <button
+                                  key={delta}
+                                  type="button"
+                                  disabled={Boolean(targetBatch?.paused)}
+                                  onClick={() => {
+                                    setHoldActive(false);
+                                    setHeldSnapshot(null);
+                                    setScaleGrossKg((prev) =>
+                                      Math.max(0, Math.round((prev + delta) * 1000) / 1000)
+                                    );
+                                    setHasWeightActivity(true);
+                                  }}
+                                  className="touch-key py-3 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 font-semibold disabled:opacity-40"
+                                >
+                                  {delta > 0
+                                    ? `+${formatWeight(delta, weightUnit, 3)}`
+                                    : formatWeight(delta, weightUnit, 3)}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {showManualKeypad && (
+                        <div
+                          className={`${
+                            showLoadCellControls ? 'lg:col-span-5' : 'lg:col-span-12'
+                          } border border-slate-300 bg-slate-50 p-4 flex flex-col justify-between gap-2.5`}
+                        >
+                          <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-300 rounded">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`text-[11px] font-mono font-semibold ${
+                                  keypadLocked ? 'text-amber-700' : 'text-slate-500'
+                                }`}
+                              >
+                                {keypadLocked ? 'KEYPAD LOCKED' : `KEYPAD ${weightUnit.toUpperCase()}`}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span
+                                className={`font-mono tabular-nums text-lg font-bold ${
+                                  keypadLocked ? 'text-slate-400' : 'text-[#0047B3]'
+                                }`}
+                              >
+                                {keypadLocked
+                                  ? '—'
+                                  : keypadBuffer || formatWeightNumber(netScaleKg, weightUnit, 3)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={toggleKeypadLock}
+                                title={
+                                  keypadLocked
+                                    ? 'Unlock manual keypad entry'
+                                    : 'Lock keypad to require live scale weighing'
+                                }
+                                className={`touch-key inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded border whitespace-nowrap ${
+                                  keypadLocked
+                                    ? 'bg-amber-600 hover:bg-amber-700 border-amber-700 text-white'
+                                    : 'bg-slate-100 hover:bg-amber-50 border-slate-300 text-slate-800'
+                                }`}
+                              >
+                                {keypadLocked ? (
+                                  <>
+                                    <Unlock className="w-3.5 h-3.5" />
+                                    <span>Unlock</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Lock className="w-3.5 h-3.5" />
+                                    <span>Lock</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {keypadLocked && (
+                            <div className="px-2.5 py-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded flex items-center gap-1.5">
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
+                              <span>Manual number entry locked. Weigh material on scale.</span>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-3 gap-2 font-mono text-sm font-semibold">
+                            {['7', '8', '9', '4', '5', '6', '1', '2', '3', '.', '0', 'BACK'].map((k) => (
+                              <button
+                                key={k}
+                                type="button"
+                                disabled={Boolean(targetBatch?.paused) || keypadLocked}
+                                onClick={() => handleKeypadPress(k)}
+                                className="touch-key py-2.5 bg-white hover:bg-blue-50 border border-slate-300 rounded text-slate-900 flex items-center justify-center disabled:opacity-40"
+                              >
+                                {k === 'BACK' ? <Delete className="w-4 h-4" /> : k}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-xs font-semibold">
+                            <button
+                              type="button"
+                              disabled={Boolean(targetBatch?.paused) || keypadLocked}
+                              onClick={() => handleKeypadPress('CLR')}
+                              className="touch-key py-2.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-slate-700 disabled:opacity-40"
+                            >
+                              Clear
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(targetBatch?.paused) || keypadLocked || !keypadBuffer}
+                              onClick={() => handleKeypadPress('APPLY')}
+                              className="touch-key py-2.5 bg-[#0047B3] hover:bg-[#003994] border border-[#003380] rounded text-white disabled:opacity-40"
+                            >
+                              Apply Weight
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Operator Comment + Primary Confirm / Pre-Weighed Bag Bar */}
-              {canOperateScale && (
+              {/* Operator Comment + Primary Confirm / Pre-Weighed Bag Bar (Batch Mode) */}
+              {!isFreeWeigh && targetBatch && selectedRow && canOperateScale && (
                 <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <MessageSquare className="w-4 h-4 text-slate-500 shrink-0" />
-                    <input
-                      type="text"
-                      value={operatorNote}
-                      onChange={(e) => setOperatorNote(e.target.value)}
-                      placeholder="Optional operator comment for BMR & Recall Log (e.g., seal checked, free-flowing)..."
-                      className="touch-key flex-1 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
-                    />
-                  </div>
+                  {showOperatorNotes && (
+                    <div className="flex items-center gap-2">
+                      <MessageSquare className="w-4 h-4 text-slate-500 shrink-0" />
+                      <input
+                        type="text"
+                        value={operatorNote}
+                        onChange={(e) => setOperatorNote(e.target.value)}
+                        placeholder="Optional operator comment for BMR & Recall Log (e.g., seal checked, free-flowing)..."
+                        className="touch-key flex-1 px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                      />
+                    </div>
+                  )}
 
                   <div className="flex flex-col sm:flex-row gap-2.5">
                     <button
@@ -2212,7 +2636,7 @@ export function WeighingTerminal({
               )}
 
               {/* Partial Weighing Lot Split Drawer */}
-              {showPartialPanel && canOperateScale && (
+              {!isFreeWeigh && targetBatch && selectedRow && showPartialPanel && canOperateScale && (
                 <div className="p-4 bg-blue-50 border border-[#0047B3]/40 space-y-3 text-xs">
                   <div className="font-semibold text-[#0047B3]">
                     Partial Weighing Split: {formatWeight(netScaleKg, weightUnit, 3)} on {selectedRow.lotCode}
@@ -2247,7 +2671,7 @@ export function WeighingTerminal({
               )}
 
               {/* Overdosage Recalculation Alert + Second Signature */}
-              {isOverdose && canOperateScale && (
+              {!isFreeWeigh && targetBatch && selectedRow && isOverdose && canOperateScale && (
                 <div className="p-4 bg-red-50 border-2 border-red-500 space-y-3 text-xs">
                   <div className="flex items-start gap-2.5">
                     <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5 blink-alarm-indicator" />
@@ -2316,7 +2740,7 @@ export function WeighingTerminal({
               )}
 
               {/* GHS Safety Symbols & Operator Text */}
-              {(activeGhs.length > 0 || activeMaterial?.ghsSafetyText) && (
+              {!isFreeWeigh && (activeGhs.length > 0 || activeMaterial?.ghsSafetyText) && (
                 <div className="p-3 bg-white text-slate-900 border border-slate-300 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="flex flex-wrap items-center gap-3">
                     {activeGhs.map((hz) => (
@@ -2330,16 +2754,9 @@ export function WeighingTerminal({
               )}
             </div>
         </div>
-        ) : (
-          <ScaleWeightIndicator
-            db={db}
-            activeUser={activeUser}
-            onOpenLabel={onOpenLabel}
-            statusBanner="No ingredient rows in this queue — live scale weight indicator remains active."
-          />
-        )}
 
         {/* Bottom Touch Queue of Weigh Steps */}
+        {showComponentQueue && !isFreeWeigh && targetBatch && queueRows.length > 0 && (
         <div className="w-full border border-slate-300 bg-white">
           <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-100">
             <div>
@@ -2460,6 +2877,7 @@ export function WeighingTerminal({
             })}
           </ul>
         </div>
+        )}
       </div>
 
       {/* Password Authorization Pop-up Frame for Re-weigh */}

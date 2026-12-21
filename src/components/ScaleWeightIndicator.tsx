@@ -41,7 +41,7 @@ interface ScaleWeightIndicatorProps {
   touchSettings?: TouchscreenUiSettings;
 }
 
-const DEFAULT_FALLBACK_SCALE: ScaleDevice = {
+export const DEFAULT_FALLBACK_SCALE: ScaleDevice = {
   id: 'virtual-station-scale',
   name: 'Station Bench Scale',
   model: 'Standard Weight Indicator · 0.005–60 kg',
@@ -91,7 +91,7 @@ function describeArc(
   return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArcFlag} 0 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
 }
 
-function RadialCapacityGauge({
+export function RadialCapacityGauge({
   netKg,
   grossKg,
   tareKg,

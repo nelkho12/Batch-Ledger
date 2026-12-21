@@ -427,6 +427,38 @@ export const api = {
       body: JSON.stringify(data)
     }),
 
+  holdJobOrder: (
+    jobOrderId: string,
+    data: { action: 'hold' | 'resume'; reason?: string; operator?: string }
+  ) =>
+    requestJson<{ jobOrder: JobOrder; affectedBatchIds: string[] }>(
+      `/api/job-orders/${jobOrderId}/hold`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data)
+      }
+    ),
+
+  fulfillJobOrder: (
+    jobOrderId: string,
+    data?: {
+      operator?: string;
+      notes?: string;
+      allowPartial?: boolean;
+      authUserId?: string;
+      authPassword?: string;
+      requireAuthPassword?: boolean;
+    }
+  ) =>
+    requestJson<{
+      jobOrder: JobOrder;
+      nextBatchId: string | null;
+      nextJobOrderId: string | null;
+    }>(`/api/job-orders/${jobOrderId}/fulfill`, {
+      method: 'POST',
+      body: JSON.stringify(data ?? {})
+    }),
+
   startBatch: (data: {
     recipeId: string;
     jobOrderId?: string;
@@ -609,11 +641,25 @@ export const api = {
       body: JSON.stringify(data)
     }),
 
-  completeBatch: (batchId: string, data: { actualYieldKg: number; operator: string }) =>
-    requestJson<BatchRun>(`/api/batches/${batchId}/complete`, {
-      method: 'POST',
-      body: JSON.stringify(data)
-    }),
+  completeBatch: (
+    batchId: string,
+    data: {
+      actualYieldKg?: number;
+      operator: string;
+      fulfillJobOrder?: boolean;
+      notes?: string;
+      authUserId?: string;
+      authPassword?: string;
+      requireAuthPassword?: boolean;
+    }
+  ) =>
+    requestJson<BatchRun & { jobOrderFulfilled?: boolean; nextBatchId?: string | null }>(
+      `/api/batches/${batchId}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data)
+      }
+    ),
 
   qaReleaseBatch: (
     batchId: string,

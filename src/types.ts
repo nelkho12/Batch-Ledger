@@ -38,6 +38,7 @@ export type BatchStatus =
 export type JobOrderStatus =
   | 'Open'
   | 'In Production'
+  | 'On Hold'
   | 'QA Hold'
   | 'Completed'
   | 'Cancelled';
@@ -76,6 +77,7 @@ export type PermissionKey =
   | 'action:batchManage'
   | 'action:overdoseRecalc'
   | 'action:jobDispatch'
+  | 'action:jobHold'
   | 'action:recipeEdit'
   | 'action:recipeApprove'
   | 'action:receiveLot'
@@ -310,6 +312,8 @@ export interface NutritionProfile {
   sodiumMg: number;
 }
 
+export type PackingUnit = 'Bag' | 'Drum' | 'Pail' | 'Carton' | 'Box' | 'Tote' | 'Bulk';
+
 export interface RawMaterial {
   id: string;
   sku: string;
@@ -321,6 +325,7 @@ export interface RawMaterial {
   storageRequirement: StorageRequirement;
   defaultTolerancePct?: number;
   activeContentPct?: number;
+  packingUnit?: PackingUnit;
   preWeighedBag?: boolean;
   bagWeightKg?: number;
   ghsHazards?: GhsHazard[];
@@ -561,6 +566,10 @@ export interface JobOrder {
   notes: string;
   createdAt: string;
   completedAt?: string;
+  heldAt?: string;
+  heldBy?: string;
+  holdReason?: string;
+  previousStatus?: 'Open' | 'In Production' | 'QA Hold';
   batchIds: string[];
   eventLogs: ProductionEventLog[];
 }
@@ -613,11 +622,24 @@ export interface TouchscreenUiSettings {
   showRadialGauge: boolean;
   compactHeader: boolean;
   highContrast: boolean;
+  showSessionBar: boolean;
+  showBatchSelector: boolean;
+  showStageAndPick: boolean;
+  showBarcodeScanner: boolean;
+  showScaleSelector: boolean;
+  showSopStrip: boolean;
+  showJobOrderProgress: boolean;
+  showLoadCellControls: boolean;
+  showManualKeypad: boolean;
+  showOperatorNotes: boolean;
+  showComponentQueue: boolean;
+  showPcSwitchButton: boolean;
 }
 
 export interface SystemSettings {
   weightUnit: WeightDisplayUnit;
   touchscreenSettings?: TouchscreenUiSettings;
+  jobHoldAccessBackfilled?: boolean;
   updatedBy?: string;
   updatedAt?: string;
 }

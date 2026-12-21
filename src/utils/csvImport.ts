@@ -191,6 +191,19 @@ export function parseMaterialsCsv(
   ]);
   const allergenCol = findColumnIndex(headers, ['Allergens', 'Allergen']);
   const ghsCol = findColumnIndex(headers, ['GHS Hazard', 'GHS Hazards', 'GHS', 'ghsHazards']);
+  const packUnitCol = findColumnIndex(headers, ['Packing Unit', 'Pack Unit', 'Container', 'packingUnit']);
+  const packSizeCol = findColumnIndex(headers, [
+    'Packing Size (kg)',
+    'Packing Size (g)',
+    'Packing Size',
+    'Pack Size (kg)',
+    'Pack Size (g)',
+    'Pack Size',
+    'Bag Weight (kg)',
+    'Bag Weight (g)',
+    'Bag Weight',
+    'bagWeightKg'
+  ]);
   const barcodeCol = findColumnIndex(headers, ['Barcode']);
 
   if (skuCol.index === -1 || nameCol.index === -1) {
@@ -263,6 +276,22 @@ export function parseMaterialsCsv(
       .map((item) => VALID_GHS.find((g) => g.toLowerCase() === item.toLowerCase()))
       .filter((g): g is GhsHazard => Boolean(g));
 
+    const validPackingUnits = ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk'] as const;
+    const rawPackUnit = (packUnitCol.index !== -1 ? row[packUnitCol.index] : '').trim();
+    const matchedPackUnit = validPackingUnits.find(
+      (u) => u.toLowerCase() === rawPackUnit.toLowerCase()
+    );
+    let bagWeightKg: number | undefined;
+    if (packSizeCol.index !== -1 && row[packSizeCol.index] !== '') {
+      const cleaned = String(row[packSizeCol.index]).replace(/[^\d.]/g, '');
+      const val = Number(cleaned);
+      if (Number.isFinite(val) && val > 0) {
+        bagWeightKg = headerImpliesGrams(packSizeCol.header, weightUnit)
+          ? displayToKg(val, 'g')
+          : val;
+      }
+    }
+
     records.push({
       sku,
       name,
@@ -271,6 +300,8 @@ export function parseMaterialsCsv(
       storageRequirement: matchedStorage,
       defaultTolerancePct: tolPct,
       activeContentPct: activePct,
+      packingUnit: matchedPackUnit ?? (bagWeightKg ? 'Bag' : undefined),
+      bagWeightKg,
       allergens,
       ghsHazards: ghsHazards.length > 0 ? ghsHazards : ['None'],
       barcode: barcodeCol.index !== -1 && row[barcodeCol.index] ? row[barcodeCol.index].trim() : undefined

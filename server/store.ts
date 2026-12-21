@@ -492,6 +492,26 @@ export function loadDatabase(): ManufacturingDatabase {
     );
   }
 
+  if (!parsed.systemSettings.jobHoldAccessBackfilled) {
+    if (Array.isArray(parsed.users)) {
+      for (const usr of parsed.users) {
+        if (
+          (usr.role === 'Supervisor' || usr.role === 'Administrator') &&
+          (!Array.isArray(usr.functionAccess) || !usr.functionAccess.includes('action:jobHold'))
+        ) {
+          const nextAccess = sanitizePermissionKeys([
+            ...(Array.isArray(usr.functionAccess) ? usr.functionAccess : []),
+            'action:jobHold'
+          ]);
+          usr.functionAccess = nextAccess;
+          usr.permissions = getPermissionLabels(nextAccess);
+        }
+      }
+    }
+    parsed.systemSettings.jobHoldAccessBackfilled = true;
+    changed = true;
+  }
+
   const db = parsed as ManufacturingDatabase;
   if (changed) {
     saveDatabase(db);

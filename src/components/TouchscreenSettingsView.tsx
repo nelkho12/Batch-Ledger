@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
+  LayoutGrid,
   Maximize2,
   Monitor,
   RotateCcw,
@@ -551,6 +552,220 @@ export function TouchscreenSettingsView({
               </div>
             </div>
           </section>
+          {/* Card 4: What to Display in Touchscreen */}
+          <section className="border border-slate-300 bg-white divide-y divide-slate-200">
+            <div className="px-4 py-3 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <LayoutGrid className="w-4 h-4 text-[#0047B3]" />
+                <h3 className="text-xs font-display font-bold text-slate-900">
+                  4. What to Display in Touchscreen Indicator
+                </h3>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500">
+                Applies to Unified Scale Indicator &amp; Batch Terminal
+              </span>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {/* Quick Display Profiles */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-800">
+                  Quick Display Profiles
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        showSessionBar: true,
+                        showBatchSelector: true,
+                        showStageAndPick: true,
+                        showBarcodeScanner: true,
+                        showScaleSelector: true,
+                        showSopStrip: true,
+                        showRadialGauge: true,
+                        showJobOrderProgress: true,
+                        showLoadCellControls: true,
+                        showManualKeypad: true,
+                        showOperatorNotes: true,
+                        showComponentQueue: true,
+                        showPcSwitchButton: true
+                      }))
+                    }
+                    className="touch-key p-2.5 rounded border border-slate-300 bg-slate-50 hover:border-[#0047B3] hover:bg-blue-50 text-left transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900">
+                      Full Batching Station
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      All weighing, staging, SOP, queue &amp; PC App switch modules ON.
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        showSessionBar: false,
+                        showBatchSelector: false,
+                        showStageAndPick: false,
+                        showBarcodeScanner: false,
+                        showScaleSelector: true,
+                        showSopStrip: false,
+                        showRadialGauge: true,
+                        showJobOrderProgress: false,
+                        showLoadCellControls: false,
+                        showManualKeypad: false,
+                        showOperatorNotes: false,
+                        showComponentQueue: false,
+                        showPcSwitchButton: false
+                      }))
+                    }
+                    className="touch-key p-2.5 rounded border border-slate-300 bg-slate-50 hover:border-[#0047B3] hover:bg-blue-50 text-left transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900">
+                      Pure Scale Indicator
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Dedicated readout, scale switcher &amp; Zero/Tare/Hold keys only.
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        showSessionBar: true,
+                        showBatchSelector: true,
+                        showStageAndPick: true,
+                        showBarcodeScanner: true,
+                        showScaleSelector: true,
+                        showSopStrip: true,
+                        showRadialGauge: true,
+                        showJobOrderProgress: true,
+                        showLoadCellControls: true,
+                        showManualKeypad: false,
+                        showOperatorNotes: false,
+                        showComponentQueue: true,
+                        showPcSwitchButton: false
+                      }))
+                    }
+                    className="touch-key p-2.5 rounded border border-slate-300 bg-slate-50 hover:border-[#0047B3] hover:bg-blue-50 text-left transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900">
+                      Shop-Floor (No Keypad)
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Hides manual keypad, comment box &amp; PC switch for strict weighing.
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Per-Module Visibility Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    {
+                      key: 'showSessionBar',
+                      label: 'Session & User Bar',
+                      desc: 'Language, unit badge & current operator bar under header.'
+                    },
+                    {
+                      key: 'showBatchSelector',
+                      label: 'Batch / Free-Weigh Strip',
+                      desc: 'Switch between Free-Weigh scale mode and active batches.'
+                    },
+                    {
+                      key: 'showStageAndPick',
+                      label: '1. Stage & Pick / Header',
+                      desc: 'Recipe instructions banner and 2-step picking/weighing tabs.'
+                    },
+                    {
+                      key: 'showBarcodeScanner',
+                      label: 'Lot & Badge Scanner',
+                      desc: 'Barcode scan bar for lots, batches & operator badges.'
+                    },
+                    {
+                      key: 'showScaleSelector',
+                      label: 'Scale Selector Strip',
+                      desc: '1-tap buttons to switch Micro / Bench / Floor scales.'
+                    },
+                    {
+                      key: 'showSopStrip',
+                      label: 'SOP Instruction Strip',
+                      desc: 'Current ingredient SOP parameters & pre-weighed bag tag.'
+                    },
+                    {
+                      key: 'showJobOrderProgress',
+                      label: 'Job Order Progress Bar',
+                      desc: 'Cumulative job target, remaining & batch progress bar.'
+                    },
+                    {
+                      key: 'showLoadCellControls',
+                      label: 'Load Cell Slider & Steps',
+                      desc: 'Simulated dosing slider and +/- step weight buttons.'
+                    },
+                    {
+                      key: 'showManualKeypad',
+                      label: 'Manual Touch Numpad',
+                      desc: 'On-screen numeric keypad & password unlock control.'
+                    },
+                    {
+                      key: 'showOperatorNotes',
+                      label: 'Operator Comment Box',
+                      desc: 'Optional BMR & recall comment input before confirming.'
+                    },
+                    {
+                      key: 'showComponentQueue',
+                      label: 'Component Weigh Queue',
+                      desc: 'Bottom color-coded ingredient cards for batch steps.'
+                    },
+                    {
+                      key: 'showPcSwitchButton',
+                      label: '"PC App" Header Button',
+                      desc: 'Allow switching back to PC App from touchscreen top bar.'
+                    }
+                  ] as const
+                ).map((item) => {
+                  const enabled = Boolean(draft[item.key]);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                      }
+                      className={`touch-key p-3 rounded border text-left transition-colors ${
+                        enabled
+                          ? 'bg-blue-50 border-[#0047B3] text-slate-900'
+                          : 'bg-slate-50 border-slate-300 text-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                        <span className="truncate">{item.label}</span>
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${
+                            enabled
+                              ? 'bg-[#0047B3] border-[#003380] text-white'
+                              : 'bg-white border-slate-300 text-slate-500'
+                          }`}
+                        >
+                          {enabled ? 'ON' : 'OFF'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-1 leading-snug">
+                        {item.desc}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
         </div>
 
         {/* Right: Live Screen Fit & Scale Indicator Preview */}
@@ -575,7 +790,7 @@ export function TouchscreenSettingsView({
                 className="w-full bg-[#F4F6FA] border-4 border-slate-950 rounded shadow-lg overflow-hidden flex flex-col"
                 style={{
                   aspectRatio: String(previewAspectRatio),
-                  maxHeight: '460px'
+                  maxHeight: '500px'
                 }}
               >
                 {/* Simulated Top Bar */}
@@ -585,37 +800,92 @@ export function TouchscreenSettingsView({
                   } bg-[#0047B3] border-b-2 border-[#003380] text-white flex items-center justify-between text-[11px]`}
                 >
                   <span className="font-display font-bold">BatchLedger</span>
-                  <span className="font-mono text-blue-100">Touchscreen Scale Indicator</span>
-                  <span className="px-1.5 py-0.5 bg-white text-[#0047B3] font-semibold rounded text-[10px]">
-                    PC App
+                  <span className="font-mono text-blue-100 truncate px-2">
+                    Touchscreen Scale Indicator
                   </span>
+                  {draft.showPcSwitchButton ? (
+                    <span className="px-1.5 py-0.5 bg-white text-[#0047B3] font-semibold rounded text-[10px] shrink-0">
+                      PC App
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.5 bg-[#059669] text-white font-semibold rounded text-[10px] shrink-0">
+                      Lock / User
+                    </span>
+                  )}
                 </div>
 
                 {/* Simulated Operator Body scaled visually */}
                 <div
-                  className={`flex-1 p-2.5 overflow-hidden flex flex-col justify-between gap-2 ${
+                  className={`flex-1 p-2.5 overflow-y-auto flex flex-col gap-1.5 ${
                     draft.highContrast ? 'bg-slate-200' : 'bg-[#F4F6FA]'
                   }`}
                   style={{ zoom: Math.min(1.08, Math.max(0.76, draft.uiScalePct / 100)) }}
                 >
+                  {draft.showSessionBar && (
+                    <div className="bg-white border border-slate-300 px-2 py-1 flex items-center justify-between text-[9px] font-mono text-slate-600">
+                      <span className="font-semibold text-slate-800">Session &amp; Operator</span>
+                      <span>{weightUnit} · Badge · Lock</span>
+                    </div>
+                  )}
+
+                  {draft.showBatchSelector && (
+                    <div className="bg-white border border-slate-300 px-2 py-1 flex items-center gap-1 text-[9px] font-mono">
+                      <span className="px-1.5 py-0.5 bg-[#0047B3] text-white rounded font-semibold">
+                        Free-Weigh
+                      </span>
+                      <span className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 rounded">
+                        Batch Queue
+                      </span>
+                    </div>
+                  )}
+
+                  {draft.showStageAndPick && (
+                    <div className="bg-slate-100 border border-slate-300 px-2 py-1 flex items-center justify-between text-[9px] font-mono text-slate-700">
+                      <span>1. Stage &amp; Pick</span>
+                      <span className="font-bold text-[#0047B3]">2. Scale Weighing</span>
+                    </div>
+                  )}
+
+                  {draft.showBarcodeScanner && (
+                    <div className="bg-white border border-slate-300 px-2 py-1 flex items-center justify-between text-[9px] font-mono text-slate-500">
+                      <span>Lot &amp; Badge Scanner</span>
+                      <span className="px-1.5 bg-[#0047B3] text-white rounded">Scan</span>
+                    </div>
+                  )}
+
                   {/* Mock Indicator Card */}
                   <div
                     className={`bg-white ${
                       draft.highContrast ? 'border-2 border-slate-900' : 'border border-slate-300'
-                    } p-2.5 flex-1 flex flex-col justify-between gap-2`}
+                    } p-2 flex-1 flex flex-col justify-between gap-1.5`}
                   >
                     <div className="flex items-center justify-between text-[10px] font-mono text-slate-600">
-                      <span className="font-semibold text-slate-900 flex items-center gap-1">
-                        <Scale className="w-3 h-3 text-[#0047B3]" />
-                        <span>{activeScale?.name ?? 'Station Bench Scale'}</span>
+                      <span className="font-semibold text-slate-900 flex items-center gap-1 truncate">
+                        <Scale className="w-3 h-3 text-[#0047B3] shrink-0" />
+                        <span className="truncate">{activeScale?.name ?? 'Station Bench Scale'}</span>
                       </span>
-                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-bold">
+                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-bold shrink-0">
                         IN TOLERANCE
                       </span>
                     </div>
 
+                    {(draft.showScaleSelector || draft.showSopStrip) && (
+                      <div className="flex flex-wrap gap-1 text-[8px] font-mono">
+                        {draft.showScaleSelector && (
+                          <span className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 rounded">
+                            Scale Selector
+                          </span>
+                        )}
+                        {draft.showSopStrip && (
+                          <span className="px-1.5 py-0.5 bg-blue-50 border border-blue-200 text-[#0047B3] rounded">
+                            SOP Strip
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     <div
-                      className={`grid gap-2 items-stretch flex-1 ${
+                      className={`grid gap-1.5 items-stretch flex-1 ${
                         draft.showRadialGauge ? 'grid-cols-12' : 'grid-cols-1'
                       }`}
                     >
@@ -633,7 +903,7 @@ export function TouchscreenSettingsView({
                           {formatWeightNumber(12.5, weightUnit, 3)}{' '}
                           <span className="text-xs text-slate-500">{weightUnit}</span>
                         </div>
-                        <div className="h-2.5 bg-slate-200 border border-slate-300 relative overflow-hidden">
+                        <div className="h-2 bg-slate-200 border border-slate-300 relative overflow-hidden">
                           <div
                             className="absolute top-0 bottom-0 bg-emerald-200"
                             style={{ left: '30%', width: '40%' }}
@@ -646,33 +916,62 @@ export function TouchscreenSettingsView({
                       </div>
 
                       {draft.showRadialGauge && (
-                        <div className="col-span-5 bg-slate-800 border border-slate-700 flex flex-col items-center justify-center p-2 text-center">
-                          <div className="w-12 h-12 rounded-full border-4 border-emerald-500 flex items-center justify-center font-mono text-[10px] font-bold text-white">
+                        <div className="col-span-5 bg-slate-800 border border-slate-700 flex flex-col items-center justify-center p-1.5 text-center">
+                          <div className="w-10 h-10 rounded-full border-4 border-emerald-500 flex items-center justify-center font-mono text-[9px] font-bold text-white">
                             100%
                           </div>
-                          <div className="text-[9px] font-mono text-slate-300 mt-1">
+                          <div className="text-[8px] font-mono text-slate-300 mt-0.5">
                             Radial Gauge
                           </div>
                         </div>
                       )}
                     </div>
 
-                    {/* Mock Touch Keys */}
-                    <div className="grid grid-cols-4 gap-1.5 font-semibold">
-                      {['Zero', 'Tare', 'Hold', 'Confirm'].map((label, idx) => (
+                    {draft.showJobOrderProgress && (
+                      <div className="h-2 bg-slate-200 border border-slate-300 relative overflow-hidden">
+                        <div className="h-full w-3/5 bg-[#0047B3]" />
+                      </div>
+                    )}
+
+                    {/* Mock Essential Scale Keys */}
+                    <div className="grid grid-cols-4 gap-1 font-semibold">
+                      {['Zero', 'Tare', 'Clear Tare', 'Hold'].map((label) => (
                         <div
                           key={label}
-                          className={`text-center rounded border ${densityButtonClass} ${
-                            idx === 3
-                              ? 'bg-[#059669] border-emerald-700 text-white'
-                              : 'bg-slate-50 border-slate-300 text-slate-800'
-                          }`}
+                          className={`text-center rounded border bg-slate-50 border-slate-300 text-slate-800 truncate px-1 ${densityButtonClass}`}
                         >
                           {label}
                         </div>
                       ))}
                     </div>
+
+                    {(draft.showLoadCellControls || draft.showManualKeypad || draft.showOperatorNotes) && (
+                      <div className="grid grid-cols-3 gap-1 text-[8px] font-mono text-center">
+                        {draft.showLoadCellControls && (
+                          <div className="px-1 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 rounded truncate">
+                            Dosing Steps
+                          </div>
+                        )}
+                        {draft.showManualKeypad && (
+                          <div className="px-1 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 rounded truncate">
+                            Touch Numpad
+                          </div>
+                        )}
+                        {draft.showOperatorNotes && (
+                          <div className="px-1 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 rounded truncate">
+                            Notes Input
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
+
+                  {draft.showComponentQueue && (
+                    <div className="bg-white border border-slate-300 px-2 py-1 text-[9px] font-mono text-slate-600 flex items-center justify-between">
+                      <span>Component Weigh Queue</span>
+                      <span>Cards ON</span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -695,9 +994,30 @@ export function TouchscreenSettingsView({
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-600">Radial Gauge Panel:</span>
+                <span className="text-slate-600">Visible Touchscreen Modules:</span>
                 <span className="font-mono font-semibold text-slate-900">
-                  {draft.showRadialGauge ? 'Visible (Split View)' : 'Hidden (Wide Digital Readout)'}
+                  {[
+                    draft.showSessionBar,
+                    draft.showBatchSelector,
+                    draft.showStageAndPick,
+                    draft.showBarcodeScanner,
+                    draft.showScaleSelector,
+                    draft.showSopStrip,
+                    draft.showRadialGauge,
+                    draft.showJobOrderProgress,
+                    draft.showLoadCellControls,
+                    draft.showManualKeypad,
+                    draft.showOperatorNotes,
+                    draft.showComponentQueue,
+                    draft.showPcSwitchButton
+                  ].filter(Boolean).length}{' '}
+                  / 13 enabled
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-600">Top Bar PC Switch Button:</span>
+                <span className="font-mono font-semibold text-slate-900">
+                  {draft.showPcSwitchButton ? 'Shown' : 'Hidden (Operator Lock Only)'}
                 </span>
               </div>
               {db.systemSettings?.updatedBy && (

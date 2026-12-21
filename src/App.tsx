@@ -566,14 +566,18 @@ export default function App() {
         {isTouchscreenMode ? (
           <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-blue-100">
             <span className="text-white font-semibold whitespace-nowrap shrink-0">
-              Touchscreen Execution
+              Touchscreen Scale Indicator
             </span>
-            <span className="text-blue-200 whitespace-nowrap shrink-0">
-              1. Stage &amp; Pick
-            </span>
-            <span className="text-blue-200 whitespace-nowrap shrink-0">
-              2. Scale Weighing
-            </span>
+            {activeTouchSettings.showStageAndPick && (
+              <>
+                <span className="text-blue-200 whitespace-nowrap shrink-0">
+                  1. Stage &amp; Pick
+                </span>
+                <span className="text-blue-200 whitespace-nowrap shrink-0">
+                  2. Scale Weighing
+                </span>
+              </>
+            )}
           </nav>
         ) : (
           <nav className="hidden lg:flex items-center gap-6 text-xs font-medium text-blue-100 min-w-0">
@@ -597,19 +601,27 @@ export default function App() {
           </nav>
         )}
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Primary Action(s) */}
+        <div className="flex items-center gap-2 shrink-0">
           {isTouchscreenMode ? (
-            userCanPc ? (
-              <button
-                type="button"
-                onClick={() => handleSwitchInterface('pc')}
-                className="touch-key inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white hover:bg-blue-50 border border-white rounded whitespace-nowrap shrink-0 shadow-sm"
-              >
-                <Monitor className="w-3.5 h-3.5" />
-                <span>{t.actions.openPcApp}</span>
-              </button>
-            ) : (
+            <>
+              {(userCanPc || activeTouchSettings.showPcSwitchButton) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    userCanPc ? handleSwitchInterface('pc') : void handleLockTerminal()
+                  }
+                  title={
+                    userCanPc
+                      ? 'Switch to PC Application'
+                      : 'Authorized login required to switch to PC Application'
+                  }
+                  className="touch-key inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#0047B3] bg-white hover:bg-blue-50 border border-white rounded whitespace-nowrap shrink-0 shadow-sm"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>{t.actions.openPcApp}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleLockTerminal()}
@@ -618,7 +630,7 @@ export default function App() {
                 <Lock className="w-3.5 h-3.5" />
                 <span>{t.actions.lockSwitch}</span>
               </button>
-            )
+            </>
           ) : (
             <button
               type="button"
@@ -696,7 +708,7 @@ export default function App() {
         } ${touchCompactHeader ? 'p-2.5 sm:p-4 space-y-3' : 'p-4 sm:p-6 space-y-5'}`}
       >
         {/* Session, Interface Mode Switcher & Operator Context Bar */}
-        {(() => {
+        {(!isTouchscreenMode || activeTouchSettings.showSessionBar) && (() => {
           const rawTitle = isTouchscreenMode ? t.titles.batches : t.titles[activeTab];
           const [headingTitle, ...headingRest] = rawTitle.split(' · ');
           const headingSub =
@@ -888,6 +900,7 @@ export default function App() {
             touchSettings={activeTouchSettings}
             onRequestSwitchUser={(badge) => void handleLockTerminal(badge)}
             initialSelectedBatchId={selectedBatchId}
+            onClearInitialBatch={() => setSelectedBatchId(null)}
             newBatchPreset={newBatchPreset}
             onClearPreset={() => setNewBatchPreset(null)}
             onRefresh={loadState}
@@ -982,6 +995,7 @@ export default function App() {
                   interfaceMode="pc"
                   onRequestSwitchUser={(badge) => void handleLockTerminal(badge)}
                   initialSelectedBatchId={selectedBatchId}
+                  onClearInitialBatch={() => setSelectedBatchId(null)}
                   newBatchPreset={newBatchPreset}
                   onClearPreset={() => setNewBatchPreset(null)}
                   onRefresh={loadState}

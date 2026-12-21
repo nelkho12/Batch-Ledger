@@ -1329,13 +1329,13 @@ export function RecipesView({
                   </table>
                 </div>
 
-                {/* Weighing Specs & Nutrition */}
-                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+                {/* Weighing Specs */}
+                <div className="divide-y divide-slate-200">
                   <div className="p-6 space-y-4">
                     <h3 className="text-sm font-display font-semibold text-slate-900">
                       Weighing Station Specs &amp; Verification Checkpoints
                     </h3>
-                    <dl className="grid grid-cols-2 gap-3 text-xs">
+                    <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                       <div>
                         <dt className="text-slate-500">Tolerance Window</dt>
                         <dd className="font-mono font-medium text-slate-900 mt-0.5">
@@ -1373,32 +1373,6 @@ export function RecipesView({
                         </div>
                       ))}
                     </div>
-                  </div>
-
-                  <div className="p-6 space-y-4">
-                    <h3 className="text-sm font-display font-semibold text-slate-900">
-                      Calculated Nutrition Profile (per 100g)
-                    </h3>
-                    <div className="grid grid-cols-3 gap-3 text-xs">
-                      {[
-                        ['Energy', `${metrics.nutrition.calories.toFixed(0)} kcal`],
-                        ['Protein', `${metrics.nutrition.proteinG.toFixed(1)} g`],
-                        ['Total Fat', `${metrics.nutrition.fatG.toFixed(1)} g`],
-                        ['Carbohydrate', `${metrics.nutrition.carbsG.toFixed(1)} g`],
-                        ['Total Sugars', `${metrics.nutrition.sugarG.toFixed(1)} g`],
-                        ['Sodium', `${metrics.nutrition.sodiumMg.toFixed(0)} mg`]
-                      ].map(([lbl, val]) => (
-                        <div key={lbl} className="p-3 border border-slate-200 bg-slate-50">
-                          <div className="text-slate-600">{lbl}</div>
-                          <div className="mt-1 text-sm font-mono font-semibold tabular-nums text-slate-900">
-                            {val}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Storage &amp; Handling: {selectedRecipe.storageInstructions}
-                    </p>
                   </div>
                 </div>
 

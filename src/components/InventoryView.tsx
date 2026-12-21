@@ -7,6 +7,7 @@ import type {
   InventoryLot,
   ManufacturingDatabase,
   MaterialCategory,
+  PackingUnit,
   QaStatus,
   RawMaterial,
   StockMovement,
@@ -19,6 +20,8 @@ import {
   displayToKg,
   downloadCsv,
   formatKg,
+  formatPackCount,
+  formatPackingSize,
   formatWeight,
   formatWeightNumber,
   getMaterialStockSummary,
@@ -61,6 +64,19 @@ const STORAGE_REQS: StorageRequirement[] = [
   'Ambient (15-22°C)',
   'Refrigerated (2-4°C)',
   'Frozen (-18°C)'
+];
+
+const PACKING_UNITS: PackingUnit[] = ['Bag', 'Drum', 'Pail', 'Carton', 'Box', 'Tote', 'Bulk'];
+
+const PACKING_PRESETS: { weightKg: number; unit: PackingUnit; label: string }[] = [
+  { weightKg: 1, unit: 'Bag', label: '1 kg Bag' },
+  { weightKg: 5, unit: 'Bag', label: '5 kg Bag' },
+  { weightKg: 10, unit: 'Bag', label: '10 kg Bag' },
+  { weightKg: 20, unit: 'Bag', label: '20 kg Bag' },
+  { weightKg: 25, unit: 'Bag', label: '25 kg Bag' },
+  { weightKg: 50, unit: 'Bag', label: '50 kg Bag' },
+  { weightKg: 200, unit: 'Drum', label: '200 kg Drum' },
+  { weightKg: 1000, unit: 'Tote', label: '1000 kg Tote' }
 ];
 
 export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps) {
@@ -127,6 +143,11 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const [skuAllergens, setSkuAllergens] = useState<Allergen[]>([]);
   const [skuActivePct, setSkuActivePct] = useState('100');
   const [skuGhs, setSkuGhs] = useState<GhsHazard>('None');
+  const [skuPackingUnit, setSkuPackingUnit] = useState<PackingUnit>('Bag');
+  const [skuPackSize, setSkuPackSize] = useState<string>(() =>
+    String(kgToDisplay(25, weightUnit))
+  );
+  const [skuPreWeighed, setSkuPreWeighed] = useState(false);
   const [skuError, setSkuError] = useState<string | null>(null);
 
   const [editingMat, setEditingMat] = useState<RawMaterial | null>(null);
@@ -135,6 +156,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const [editMatReorder, setEditMatReorder] = useState('0');
   const [editMatActivePct, setEditMatActivePct] = useState('100');
   const [editMatStorage, setEditMatStorage] = useState<StorageRequirement>('Dry (<55% RH)');
+  const [editMatPackingUnit, setEditMatPackingUnit] = useState<PackingUnit>('Bag');
+  const [editMatPackSize, setEditMatPackSize] = useState('');
+  const [editMatPreWeighed, setEditMatPreWeighed] = useState(false);
   const [editSyncDrafts, setEditSyncDrafts] = useState(false);
   const [editMatError, setEditMatError] = useState<string | null>(null);
 
@@ -347,6 +371,13 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
     setEditMatReorder(String(kgToDisplay(mat.reorderPointKg, weightUnit)));
     setEditMatActivePct(String(mat.activeContentPct ?? 100));
     setEditMatStorage(mat.storageRequirement);
+    setEditMatPackingUnit(mat.packingUnit ?? 'Bag');
+    setEditMatPackSize(
+      mat.bagWeightKg && mat.bagWeightKg > 0
+        ? String(kgToDisplay(mat.bagWeightKg, weightUnit))
+        : ''
+    );
+    setEditMatPreWeighed(Boolean(mat.preWeighedBag));
     setEditSyncDrafts(false);
     setEditMatError(null);
   };
@@ -360,6 +391,14 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
       setEditMatError('Default tolerance must be between ±0.01% and ±25.00%.');
       return;
     }
+    const parsedPackKg =
+      editMatPackingUnit === 'Bulk' || !editMatPackSize.trim()
+        ? 0
+        : displayToKg(Number(editMatPackSize) || 0, weightUnit);
+    if (editMatPackingUnit !== 'Bulk' && editMatPackSize.trim() !== '' && parsedPackKg <= 0) {
+      setEditMatError('Packing size must be greater than 0.');
+      return;
+    }
     setSaving(true);
     try {
       await api.updateMaterial(editingMat.id, {
@@ -368,6 +407,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         reorderPointKg: displayToKg(Number(editMatReorder) || 0, weightUnit),
         activeContentPct: Number(editMatActivePct) || 100,
         storageRequirement: editMatStorage,
+        packingUnit: editMatPackingUnit,
+        bagWeightKg: parsedPackKg > 0 ? parsedPackKg : 0,
+        preWeighedBag: parsedPackKg > 0 && editMatPreWeighed,
         syncDraftRecipes: editSyncDrafts
       });
       await onRefresh();
@@ -382,6 +424,14 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const handleCreateSku = async (e: React.FormEvent) => {
     e.preventDefault();
     setSkuError(null);
+    const parsedPackKg =
+      skuPackingUnit === 'Bulk' || !skuPackSize.trim()
+        ? 0
+        : displayToKg(Number(skuPackSize) || 0, weightUnit);
+    if (skuPackingUnit !== 'Bulk' && skuPackSize.trim() !== '' && parsedPackKg <= 0) {
+      setSkuError('Packing size must be greater than 0.');
+      return;
+    }
     setSaving(true);
     try {
       await api.createMaterial({
@@ -394,6 +444,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         storageRequirement: skuStorage,
         defaultTolerancePct: Number(skuTolerance) || 0.5,
         activeContentPct: Number(skuActivePct) || 100,
+        packingUnit: skuPackingUnit,
+        ...(parsedPackKg > 0 ? { bagWeightKg: parsedPackKg } : {}),
+        ...(parsedPackKg > 0 && skuPreWeighed ? { preWeighedBag: true } : {}),
         ghsHazards: [skuGhs],
         nutritionPer100g: {
           calories: 0,
@@ -409,6 +462,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
       setShowSkuModal(false);
       setSkuName('');
       setSkuTolerance('0.50');
+      setSkuPackingUnit('Bag');
+      setSkuPackSize(String(kgToDisplay(25, weightUnit)));
+      setSkuPreWeighed(false);
       setSkuAllergens([]);
     } catch (err) {
       setSkuError(err instanceof Error ? err.message : 'Failed to create raw material.');
@@ -486,6 +542,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           'SKU',
           'Material Name',
           'Category',
+          'Packing Unit',
+          `Packing Size (${weightUnit})`,
           'Storage Requirement',
           'Default Tolerance (%)',
           'Active Content (%)',
@@ -496,12 +554,14 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
         [
           [
             'RM-7010',
-            'Organic Coconut Sugar',
+            'Refined Cane Sugar',
             'Sweeteners',
+            'Bag',
+            weightUnit === 'g' ? '50000' : '50',
             'Dry (<55% RH)',
             '0.50',
             '100',
-            weightUnit === 'g' ? '50000' : '50',
+            weightUnit === 'g' ? '100000' : '100',
             '',
             'None'
           ]
@@ -552,6 +612,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           'SKU',
           'Material Name',
           'Category',
+          'Packing Unit',
+          `Packing Size (${weightUnit})`,
+          'Pre-Weighed Pack',
           'Storage Requirement',
           'Default Tolerance (%)',
           'Active Content (%)',
@@ -563,6 +626,11 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
           m.sku,
           m.name,
           m.category,
+          m.packingUnit ?? '',
+          m.bagWeightKg && m.bagWeightKg > 0
+            ? kgToDisplay(m.bagWeightKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2)
+            : '',
+          m.preWeighedBag ? 'Yes' : 'No',
           m.storageRequirement,
           (m.defaultTolerancePct ?? 0.5).toFixed(2),
           String(m.activeContentPct ?? 100),
@@ -843,6 +911,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-600 bg-slate-50">
                 <th className="py-3 px-4">Material Code &amp; Ingredient</th>
+                <th className="py-3 px-4">Packing Size</th>
                 <th className="py-3 px-4">Category &amp; Storage</th>
                 <th className="py-3 px-4">Allergens &amp; GHS</th>
                 <th className="py-3 px-4 text-right">Default Tol</th>
@@ -857,6 +926,12 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 const stock = getMaterialStockSummary(mat.id, db.lots);
                 const belowReorder = stock.unreservedReleasedKg < mat.reorderPointKg;
                 const matTol = mat.defaultTolerancePct ?? 0.5;
+                const packLabel = formatPackingSize(mat.bagWeightKg, mat.packingUnit, weightUnit);
+                const packStockLabel = formatPackCount(
+                  stock.unreservedReleasedKg,
+                  mat.bagWeightKg,
+                  mat.packingUnit
+                );
                 return (
                   <tr key={mat.id} className="hover:bg-blue-50/40">
                     <td className="py-3 px-4">
@@ -867,6 +942,19 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                           <span className="text-[#0047B3] font-semibold"> · {mat.activeContentPct}% active</span>
                         )}
                       </div>
+                    </td>
+                    <td className="py-3 px-4 text-xs whitespace-nowrap">
+                      {packLabel ? (
+                        <div>
+                          <div className="font-mono font-semibold text-slate-900">{packLabel}</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {packStockLabel ? `≈ ${packStockLabel}` : 'Standard pack'}
+                            {mat.preWeighedBag ? ' · Pre-weighed' : ''}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">Not set</span>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-xs text-slate-700">
                       <div>{mat.category}</div>
@@ -936,7 +1024,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               })}
               {filteredMaterials.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-sm text-slate-600">
+                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600">
                     No raw materials match your current filter.
                   </td>
                 </tr>
@@ -1041,12 +1129,56 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   onChange={(e) => setRecMaterialId(e.target.value)}
                   className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
                 >
-                  {db.materials.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.sku} — {m.name}
-                    </option>
-                  ))}
+                  {db.materials.map((m) => {
+                    const packStr = formatPackingSize(m.bagWeightKg, m.packingUnit, weightUnit);
+                    return (
+                      <option key={m.id} value={m.id}>
+                        {m.sku} — {m.name}
+                        {packStr ? ` (${packStr})` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
+                {(() => {
+                  const recMat = db.materials.find((m) => m.id === recMaterialId);
+                  if (!recMat?.bagWeightKg || recMat.bagWeightKg <= 0) return null;
+                  const unitLabel = recMat.packingUnit ?? 'Bag';
+                  const packStr = formatPackingSize(recMat.bagWeightKg, unitLabel, weightUnit);
+                  const qtyKg = displayToKg(Number(recQtyKg) || 0, weightUnit);
+                  const packCountStr = formatPackCount(qtyKg, recMat.bagWeightKg, unitLabel);
+                  return (
+                    <div className="mt-2 p-2.5 bg-blue-50/70 border border-blue-200 rounded flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-700">
+                        Standard Pack: <span className="font-mono font-semibold text-[#0047B3]">{packStr}</span>
+                        {packCountStr && (
+                          <span className="ml-2 font-mono text-slate-600">(= {packCountStr})</span>
+                        )}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {[1, 5, 10, 20].map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() =>
+                              setRecQtyKg(
+                                String(
+                                  Number(
+                                    kgToDisplay(cnt * (recMat.bagWeightKg ?? 0), weightUnit).toFixed(
+                                      weightUnit === 'g' ? 0 : 3
+                                    )
+                                  )
+                                )
+                              )
+                            }
+                            className="px-2 py-1 text-[11px] font-mono font-semibold bg-white border border-blue-300 text-[#0047B3] hover:bg-blue-100 rounded"
+                          >
+                            {cnt} {cnt === 1 ? unitLabel : `${unitLabel}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
@@ -1333,6 +1465,89 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   />
                 </div>
               </div>
+              <div className="p-3.5 border border-slate-200 bg-slate-50 rounded space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-900">
+                    Packing Size &amp; Container
+                  </label>
+                  <span className="font-mono text-xs font-semibold text-[#0047B3]">
+                    {skuPackingUnit === 'Bulk'
+                      ? 'Bulk'
+                      : Number(skuPackSize) > 0
+                      ? `${skuPackSize} ${weightUnit} / ${skuPackingUnit}`
+                      : 'Optional'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {PACKING_PRESETS.map((preset) => {
+                    const presetDisplay = kgToDisplay(preset.weightKg, weightUnit);
+                    const active =
+                      skuPackingUnit === preset.unit &&
+                      Math.abs((Number(skuPackSize) || 0) - presetDisplay) < 0.01;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setSkuPackingUnit(preset.unit);
+                          setSkuPackSize(String(presetDisplay));
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-mono font-semibold rounded border transition-colors ${
+                          active
+                            ? 'bg-[#0047B3] border-[#003380] text-white'
+                            : 'bg-white border-slate-300 text-slate-700 hover:border-[#0047B3]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Container Type
+                    </label>
+                    <select
+                      value={skuPackingUnit}
+                      onChange={(e) => setSkuPackingUnit(e.target.value as PackingUnit)}
+                      className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                    >
+                      {PACKING_UNITS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Net Weight per {skuPackingUnit} ({weightUnit})
+                    </label>
+                    <input
+                      type="number"
+                      disabled={skuPackingUnit === 'Bulk'}
+                      step={weightUnit === 'g' ? '100' : '0.5'}
+                      min="0.1"
+                      value={skuPackingUnit === 'Bulk' ? '' : skuPackSize}
+                      onChange={(e) => setSkuPackSize(e.target.value)}
+                      placeholder={skuPackingUnit === 'Bulk' ? 'Bulk / Silo' : weightUnit === 'g' ? '25000' : '25 or 50'}
+                      className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900 disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+                {skuPackingUnit !== 'Bulk' && Number(skuPackSize) > 0 && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={skuPreWeighed}
+                      onChange={(e) => setSkuPreWeighed(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-400 text-[#0047B3]"
+                    />
+                    <span>Pre-weighed supplier pack (eligible for whole-{skuPackingUnit.toLowerCase()} dosing)</span>
+                  </label>
+                )}
+              </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Storage Requirement
@@ -1532,6 +1747,90 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 </label>
               </div>
 
+              <div className="p-3.5 border border-slate-200 bg-slate-50 rounded space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-900">
+                    Packing Size &amp; Container
+                  </label>
+                  <span className="font-mono text-xs font-semibold text-[#0047B3]">
+                    {editMatPackingUnit === 'Bulk'
+                      ? 'Bulk'
+                      : Number(editMatPackSize) > 0
+                      ? `${editMatPackSize} ${weightUnit} / ${editMatPackingUnit}`
+                      : 'Not set'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {PACKING_PRESETS.map((preset) => {
+                    const presetDisplay = kgToDisplay(preset.weightKg, weightUnit);
+                    const active =
+                      editMatPackingUnit === preset.unit &&
+                      Math.abs((Number(editMatPackSize) || 0) - presetDisplay) < 0.01;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setEditMatPackingUnit(preset.unit);
+                          setEditMatPackSize(String(presetDisplay));
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-mono font-semibold rounded border transition-colors ${
+                          active
+                            ? 'bg-[#0047B3] border-[#003380] text-white'
+                            : 'bg-white border-slate-300 text-slate-700 hover:border-[#0047B3]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Container Type
+                    </label>
+                    <select
+                      value={editMatPackingUnit}
+                      onChange={(e) => setEditMatPackingUnit(e.target.value as PackingUnit)}
+                      className="touch-key w-full px-3 py-2 text-xs border border-slate-300 rounded bg-white text-slate-900"
+                    >
+                      {PACKING_UNITS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Net Weight per {editMatPackingUnit} ({weightUnit})
+                    </label>
+                    <input
+                      type="number"
+                      disabled={editMatPackingUnit === 'Bulk'}
+                      step={weightUnit === 'g' ? '100' : '0.5'}
+                      min="0.1"
+                      value={editMatPackingUnit === 'Bulk' ? '' : editMatPackSize}
+                      onChange={(e) => setEditMatPackSize(e.target.value)}
+                      placeholder={editMatPackingUnit === 'Bulk' ? 'Bulk / Silo' : weightUnit === 'g' ? '25000' : '25 or 50'}
+                      className="touch-key w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded bg-white text-slate-900 disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+                {editMatPackingUnit !== 'Bulk' && Number(editMatPackSize) > 0 && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={editMatPreWeighed}
+                      onChange={(e) => setEditMatPreWeighed(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-400 text-[#0047B3]"
+                    />
+                    <span>Pre-weighed supplier pack (eligible for whole-{editMatPackingUnit.toLowerCase()} dosing)</span>
+                  </label>
+                )}
+              </div>
+
               <div className="grid grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1700,7 +1999,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 <p className="text-[11px] text-slate-500">
                   {csvKind === 'lots'
                     ? `Required columns: Lot Code, Material Code (SKU), Quantity (${weightUnit}), Expiry Date (YYYY-MM-DD). Optional: COA Reference, QA Status, Storage Zone.`
-                    : `Required columns: SKU, Material Name. Optional: Category, Storage Requirement, Default Tolerance (%), Active Content (%), Reorder Point (${weightUnit}), Allergens, GHS Hazard.`}
+                    : `Required columns: SKU, Material Name. Optional: Category, Packing Unit, Packing Size (${weightUnit}), Storage Requirement, Default Tolerance (%), Active Content (%), Reorder Point (${weightUnit}), Allergens, GHS Hazard.`}
                 </p>
               </div>
 
@@ -1719,7 +2018,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   placeholder={
                     csvKind === 'lots'
                       ? `Lot Code,Material Code,COA Reference,QA Status,Quantity (${weightUnit}),Expiry Date,Storage Zone\nLOT-1001-01,RM-1001,COA-9001,Quarantine,50,2027-12-31,Receiving Bay R-01`
-                      : `SKU,Material Name,Category,Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Organic Coconut Sugar,Sweeteners,Dry (<55% RH),0.50,100,50`
+                      : `SKU,Material Name,Category,Packing Unit,Packing Size (${weightUnit}),Storage Requirement,Default Tolerance (%),Active Content (%),Reorder Point (${weightUnit})\nRM-7010,Refined Cane Sugar,Sweeteners,Bag,50,Dry (<55% RH),0.50,100,100`
                   }
                   className="w-full p-3 font-mono text-xs border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
                 />
@@ -1763,6 +2062,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                               <>
                                 <th className="py-1.5 px-2.5">SKU</th>
                                 <th className="py-1.5 px-2.5">Name</th>
+                                <th className="py-1.5 px-2.5">Packing</th>
                                 <th className="py-1.5 px-2.5">Category</th>
                                 <th className="py-1.5 px-2.5 text-right">Tol (%)</th>
                                 <th className="py-1.5 px-2.5 text-right">Reorder ({weightUnit})</th>
@@ -1788,6 +2088,13 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                                 <>
                                   <td className="py-1.5 px-2.5 font-semibold">{String(rec.sku)}</td>
                                   <td className="py-1.5 px-2.5 font-sans">{String(rec.name)}</td>
+                                  <td className="py-1.5 px-2.5 font-mono">
+                                    {formatPackingSize(
+                                      rec.bagWeightKg ? Number(rec.bagWeightKg) : undefined,
+                                      rec.packingUnit ? String(rec.packingUnit) : undefined,
+                                      weightUnit
+                                    ) ?? '—'}
+                                  </td>
                                   <td className="py-1.5 px-2.5 font-sans">{String(rec.category)}</td>
                                   <td className="py-1.5 px-2.5 text-right tabular-nums">
                                     ±{Number(rec.defaultTolerancePct ?? 0.5).toFixed(2)}%
