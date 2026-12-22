@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckSquare, KeyRound, Plus, RotateCcw, Scale, Shield, Square, UserPlus, X } from 'lucide-react';
+import { CheckSquare, KeyRound, Plus, RotateCcw, Scale, Shield, Square, Unlock, UserPlus, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   PermissionKey,
@@ -132,6 +132,25 @@ export function UserAccessModal({
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update user access.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUnlockUser = async (target: WorkstationUser) => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setSaving(true);
+    try {
+      const res = await api.unlockUser(target.id);
+      await onRefresh();
+      setNoticeMsg(
+        res.clearedCount > 0
+          ? `Cleared ${res.clearedCount} failed-attempt lockout(s) for ${target.name}.`
+          : `${target.name} has no active lockout.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to clear lockout.');
     } finally {
       setSaving(false);
     }
@@ -301,18 +320,30 @@ export function UserAccessModal({
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => selectUserForEdit(u)}
-                          className={`touch-key inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold rounded border whitespace-nowrap shrink-0 ${
-                            isEditingThis
-                              ? 'bg-[#0047B3] text-white border-[#0047B3]'
-                              : 'bg-blue-50 border-[#0047B3]/30 hover:bg-blue-100 text-[#0047B3]'
-                          }`}
-                        >
-                          <KeyRound className="w-3.5 h-3.5" />
-                          <span>{isEditingThis ? 'Editing Access' : 'Edit Access / PIN'}</span>
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void handleUnlockUser(u)}
+                            title={`Clear failed-attempt lockouts for ${u.name}`}
+                            className="touch-key inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold rounded border border-slate-300 bg-white hover:border-[#0047B3] hover:text-[#0047B3] text-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            <Unlock className="w-3.5 h-3.5" />
+                            <span>Unlock</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => selectUserForEdit(u)}
+                            className={`touch-key inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold rounded border whitespace-nowrap shrink-0 ${
+                              isEditingThis
+                                ? 'bg-[#0047B3] text-white border-[#0047B3]'
+                                : 'bg-blue-50 border-[#0047B3]/30 hover:bg-blue-100 text-[#0047B3]'
+                            }`}
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            <span>{isEditingThis ? 'Editing Access' : 'Edit Access / PIN'}</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

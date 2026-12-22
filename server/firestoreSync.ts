@@ -297,11 +297,23 @@ export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFire
 }
 
 export function decodeFirebaseToken(token: string): VerifiedFirebaseToken {
+  const ctx = requestStorage.getStore();
+  if (ctx && ctx.token === token) {
+    return { uid: ctx.uid, email: ctx.email, emailVerified: true };
+  }
   const cached = getCachedVerifiedToken(token);
   if (!cached) {
     throw new FirebaseAuthError('Firebase authentication token has not been verified.', 401);
   }
   return cached;
+}
+
+async function resolveVerifiedFirebaseClaims(token: string): Promise<VerifiedFirebaseToken> {
+  const ctx = requestStorage.getStore();
+  if (ctx && ctx.token === token) {
+    return { uid: ctx.uid, email: ctx.email, emailVerified: true };
+  }
+  return verifyFirebaseIdToken(token);
 }
 
 export function runWithFirebaseContext<T>(
@@ -487,6 +499,21 @@ function docIdFromName(name: string): string {
   return parts[parts.length - 1] || '';
 }
 
+function clampStr(val: unknown, maxLen: number): string {
+  const s = typeof val === 'string' ? val : String(val ?? '');
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function clampOptStr(val: unknown, maxLen: number): string | undefined {
+  if (val === undefined || val === null) return undefined;
+  const s = typeof val === 'string' ? val : String(val);
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function clampArr<T>(val: unknown, maxLen: number): T[] {
+  return Array.isArray(val) ? (val.slice(0, maxLen) as T[]) : [];
+}
+
 function toPlantFields(db: ManufacturingDatabase, ownerUid: string): Record<string, unknown> {
   return stripUndefinedDeep({
     id: ownerUid,
@@ -497,8 +524,8 @@ function toPlantFields(db: ManufacturingDatabase, ownerUid: string): Record<stri
     ...(db.systemSettings?.jobHoldAccessBackfilled ? { jobHoldAccessBackfilled: true } : {}),
     ...(db.systemSettings?.counters ? { counters: db.systemSettings.counters } : {}),
     authSetupComplete: Boolean(db.authSetupComplete),
-    updatedBy: db.systemSettings?.updatedBy,
-    updatedAtIso: db.systemSettings?.updatedAt
+    updatedBy: clampOptStr(db.systemSettings?.updatedBy, 120),
+    updatedAtIso: clampOptStr(db.systemSettings?.updatedAt, 40)
   }) as Record<string, unknown>;
 }
 
@@ -507,6 +534,36 @@ function toCollectionDocFields(
   item: Record<string, unknown>,
   ownerUid: string
 ): Record<string, unknown> {
+  if (col === 'materials') {
+    return stripUndefinedDeep({
+      ...item,
+      ownerUid,
+      sku: clampStr(item.sku, 64),
+      name: clampStr(item.name, 160),
+      category: clampStr(item.category, 80),
+      storageRequirement: clampStr(item.storageRequirement, 80),
+      allergens: clampArr<string>(item.allergens, 15).map((a) => clampStr(a, 128)),
+      ...(item.ghsHazards !== undefined
+        ? { ghsHazards: clampArr<string>(item.ghsHazards, 10).map((g) => clampStr(g, 128)) }
+        : {}),
+      ghsSafetyText: clampOptStr(item.ghsSafetyText, 300),
+      barcode: clampOptStr(item.barcode, 120)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'lots') {
+    return stripUndefinedDeep({
+      ...item,
+      ownerUid,
+      lotCode: clampStr(item.lotCode, 80),
+      supplierName: clampOptStr(item.supplierName, 160),
+      coaNumber: clampStr(item.coaNumber, 100),
+      receivedDate: clampStr(item.receivedDate, 32),
+      expiryDate: clampStr(item.expiryDate, 32),
+      qaVerifiedBy: clampOptStr(item.qaVerifiedBy, 120),
+      qaNotes: clampOptStr(item.qaNotes, 400),
+      storageZone: clampStr(item.storageZone, 100)
+    }) as Record<string, unknown>;
+  }
   if (col === 'recipes') {
     const { updatedAt, approvalHistory, versionHistory, ...rest } = item;
     void approvalHistory;
@@ -514,7 +571,19 @@ function toCollectionDocFields(
     return stripUndefinedDeep({
       ...rest,
       ownerUid,
-      updatedAtIso: String(updatedAt || new Date().toISOString().slice(0, 10))
+      code: clampStr(rest.code, 64),
+      name: clampStr(rest.name, 160),
+      revision: clampStr(rest.revision, 32),
+      category: clampStr(rest.category, 80),
+      storageInstructions: clampStr(rest.storageInstructions, 400),
+      ingredients: clampArr(rest.ingredients, 100),
+      ...(rest.processSteps !== undefined ? { processSteps: clampArr(rest.processSteps, 60) } : {}),
+      ccpSteps: clampArr(rest.ccpSteps, 40),
+      approvedBy: clampStr(rest.approvedBy, 120),
+      submittedForQaAt: clampOptStr(rest.submittedForQaAt, 40),
+      submittedForQaBy: clampOptStr(rest.submittedForQaBy, 120),
+      submittedForQaById: clampOptStr(rest.submittedForQaById, 128),
+      updatedAtIso: clampStr(updatedAt || new Date().toISOString().slice(0, 10), 40)
     }) as Record<string, unknown>;
   }
   if (col === 'jobOrders') {
@@ -523,38 +592,135 @@ function toCollectionDocFields(
     return stripUndefinedDeep({
       ...rest,
       ownerUid,
-      createdAtIso: String(createdAt || new Date().toISOString())
+      jobNumber: clampStr(rest.jobNumber, 64),
+      recipeCode: clampStr(rest.recipeCode, 64),
+      recipeName: clampStr(rest.recipeName, 160),
+      recipeRevision: clampStr(rest.recipeRevision, 32),
+      customerOrOrderRef: clampStr(rest.customerOrOrderRef, 200),
+      scheduledDate: clampStr(rest.scheduledDate, 32),
+      dueDate: clampStr(rest.dueDate, 32),
+      validUntil: clampOptStr(rest.validUntil, 32),
+      productionLine: clampStr(rest.productionLine, 120),
+      supervisor: clampStr(rest.supervisor, 120),
+      notes: clampStr(rest.notes, 1500),
+      completedAt: clampOptStr(rest.completedAt, 40),
+      heldAt: clampOptStr(rest.heldAt, 40),
+      heldBy: clampOptStr(rest.heldBy, 120),
+      holdReason: clampOptStr(rest.holdReason, 400),
+      batchIds: clampArr<string>(rest.batchIds, 100).map((b) => clampStr(b, 128)),
+      createdAtIso: clampStr(createdAt || new Date().toISOString(), 40)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'batches') {
+    return stripUndefinedDeep({
+      ...item,
+      ownerUid,
+      batchNumber: clampStr(item.batchNumber, 64),
+      finishedLotCode: clampStr(item.finishedLotCode, 80),
+      jobOrderId: clampOptStr(item.jobOrderId, 128),
+      jobNumber: clampOptStr(item.jobNumber, 64),
+      batchSequenceLabel: clampOptStr(item.batchSequenceLabel, 64),
+      recipeCode: clampStr(item.recipeCode, 64),
+      recipeName: clampStr(item.recipeName, 160),
+      recipeRevision: clampStr(item.recipeRevision, 32),
+      productionLine: clampStr(item.productionLine, 120),
+      leadOperator: clampStr(item.leadOperator, 120),
+      plannedDate: clampStr(item.plannedDate, 32),
+      startedAt: clampOptStr(item.startedAt, 40),
+      completedAt: clampOptStr(item.completedAt, 40),
+      expiryDate: clampOptStr(item.expiryDate, 32),
+      allergensDeclared: clampArr<string>(item.allergensDeclared, 15).map((a) => clampStr(a, 128)),
+      allocations: clampArr(item.allocations, 150),
+      stepRecords: clampArr(item.stepRecords, 60),
+      ccpLogs: clampArr(item.ccpLogs, 40),
+      pausedAt: clampOptStr(item.pausedAt, 40),
+      pausedBy: clampOptStr(item.pausedBy, 120),
+      checkAndAdjustNotes: clampOptStr(item.checkAndAdjustNotes, 400),
+      ...(item.pickingItems !== undefined ? { pickingItems: clampArr(item.pickingItems, 150) } : {}),
+      ...(item.collationItems !== undefined ? { collationItems: clampArr(item.collationItems, 150) } : {}),
+      collationVessel: clampOptStr(item.collationVessel, 120),
+      qaReleaseBy: clampOptStr(item.qaReleaseBy, 120),
+      qaReleaseAt: clampOptStr(item.qaReleaseAt, 40),
+      qaReleaseNotes: clampOptStr(item.qaReleaseNotes, 400)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'movements') {
+    return stripUndefinedDeep({
+      ...item,
+      ownerUid,
+      timestamp: clampStr(item.timestamp, 40),
+      lotCode: clampStr(item.lotCode, 80),
+      materialName: clampStr(item.materialName, 160),
+      referenceId: clampStr(item.referenceId, 120),
+      operator: clampStr(item.operator, 120),
+      notes: clampStr(item.notes, 400)
     }) as Record<string, unknown>;
   }
   if (col === 'workstationUsers') {
     const { hasPin, ...rest } = item;
     void hasPin;
+    const functionAccess = Array.isArray(rest.functionAccess)
+      ? sanitizePermissionKeys(rest.functionAccess as string[]).slice(0, 40)
+      : [];
+    const permissions = Array.isArray(rest.permissions)
+      ? clampArr<string>(rest.permissions, 40).map((p) => clampStr(p, 128))
+      : getPermissionLabels(functionAccess).slice(0, 40);
     return stripUndefinedDeep({
       ...rest,
-      ownerUid
+      ownerUid,
+      name: clampStr(rest.name, 120),
+      badgeBarcode: clampStr(rest.badgeBarcode, 64),
+      functionAccess,
+      permissions,
+      pinHash: clampOptStr(rest.pinHash, 300)
     }) as Record<string, unknown>;
   }
   if (col === 'scales') {
     const scale = { ...item };
-    if (typeof scale.lastError === 'string' && scale.lastError.length > 480) {
-      scale.lastError = scale.lastError.slice(0, 480);
-    }
     if (!scale.nextCalibrationDue) {
       scale.nextCalibrationDue = String(scale.lastCalibratedAt || new Date().toISOString()).slice(0, 10);
     }
     return stripUndefinedDeep({
       ...scale,
-      ownerUid
+      ownerUid,
+      name: clampStr(scale.name, 120),
+      model: clampStr(scale.model, 120),
+      lastCalibratedAt: clampStr(scale.lastCalibratedAt, 40),
+      nextCalibrationDue: clampStr(scale.nextCalibrationDue, 40),
+      certificateNumber: clampOptStr(scale.certificateNumber, 80),
+      certificateExpiryDate: clampOptStr(scale.certificateExpiryDate, 32),
+      lastCommunicationAt: clampOptStr(scale.lastCommunicationAt, 40),
+      lastError: clampOptStr(scale.lastError, 480)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'calibrationLogs') {
+    return stripUndefinedDeep({
+      ...item,
+      ownerUid,
+      scaleName: clampStr(item.scaleName, 120),
+      timestamp: clampStr(item.timestamp, 40),
+      operator: clampStr(item.operator, 120),
+      standard: clampOptStr(item.standard, 64),
+      testType: clampOptStr(item.testType, 80),
+      certificateNumber: clampOptStr(item.certificateNumber, 80),
+      certificateExpiryDate: clampOptStr(item.certificateExpiryDate, 32),
+      testWeightClass: clampOptStr(item.testWeightClass, 32),
+      testWeightSerial: clampOptStr(item.testWeightSerial, 80),
+      ...(item.weightChecks !== undefined ? { weightChecks: clampArr(item.weightChecks, 20) } : {}),
+      notes: clampOptStr(item.notes, 400)
     }) as Record<string, unknown>;
   }
   if (col === 'auditTrail') {
-    const entry = { ...item };
-    if (typeof entry.details === 'string' && entry.details.length > 1950) {
-      entry.details = entry.details.slice(0, 1950);
-    }
     return stripUndefinedDeep({
-      ...entry,
-      ownerUid
+      ...item,
+      ownerUid,
+      timestamp: clampStr(item.timestamp, 40),
+      category: clampStr(item.category, 64),
+      entityRef: clampStr(item.entityRef, 120),
+      action: clampStr(item.action, 160),
+      details: clampStr(item.details, 1950),
+      operator: clampStr(item.operator, 120),
+      secondSigner: clampOptStr(item.secondSigner, 120)
     }) as Record<string, unknown>;
   }
   return stripUndefinedDeep({
@@ -572,14 +738,14 @@ function toRecipeApprovalFields(
     id: entry.id,
     ownerUid,
     recipeId,
-    timestamp: entry.timestamp,
-    revision: entry.revision,
-    action: entry.action,
-    fromStatus: entry.fromStatus,
+    timestamp: clampStr(entry.timestamp, 40),
+    revision: clampStr(entry.revision, 32),
+    action: clampStr(entry.action, 64),
+    fromStatus: clampOptStr(entry.fromStatus, 32),
     toStatus: entry.toStatus,
-    actor: entry.actor,
-    actorRole: entry.actorRole,
-    comment: entry.comment
+    actor: clampStr(entry.actor, 120),
+    actorRole: clampStr(entry.actorRole, 64),
+    comment: clampOptStr(entry.comment, 400)
   }) as Record<string, unknown>;
 }
 
@@ -592,17 +758,17 @@ function toRecipeRevisionFields(
     id: snap.id,
     ownerUid,
     recipeId,
-    revision: snap.revision,
+    revision: clampStr(snap.revision, 32),
     status: snap.status,
-    updatedAtIso: snap.updatedAt,
-    approvedBy: snap.approvedBy,
+    updatedAtIso: clampStr(snap.updatedAt, 40),
+    approvedBy: clampStr(snap.approvedBy, 120),
     standardBatchSizeKg: snap.standardBatchSizeKg,
     expectedYieldPct: snap.expectedYieldPct,
     shelfLifeDays: snap.shelfLifeDays,
     confidential: snap.confidential,
-    ingredients: snap.ingredients,
-    changeSummary: snap.changeSummary,
-    savedBy: snap.savedBy
+    ingredients: clampArr(snap.ingredients, 100),
+    changeSummary: clampStr(snap.changeSummary, 400),
+    savedBy: clampStr(snap.savedBy, 120)
   }) as Record<string, unknown>;
 }
 
@@ -615,12 +781,12 @@ function toJobOrderEventFields(
     id: evt.id,
     ownerUid,
     jobOrderId,
-    timestamp: evt.timestamp,
-    batchNumber: evt.batchNumber,
-    phase: evt.phase,
-    action: evt.action,
-    details: evt.details.length > 580 ? evt.details.slice(0, 580) : evt.details,
-    operator: evt.operator,
+    timestamp: clampStr(evt.timestamp, 40),
+    batchNumber: clampStr(evt.batchNumber, 64),
+    phase: clampStr(evt.phase, 64),
+    action: clampStr(evt.action, 160),
+    details: clampStr(evt.details, 580),
+    operator: clampStr(evt.operator, 120),
     status: evt.status
   }) as Record<string, unknown>;
 }
@@ -876,6 +1042,16 @@ async function queryOwnerCollectionPage(
   return { docs: pageDocs, hasMore, nextCursor };
 }
 
+function summarizeCommitWrite(w: FirestoreCommitWrite): string {
+  const prefix = `${DOCS_PARENT}/`;
+  const stripPrefix = (name: string) => (name.startsWith(prefix) ? name.slice(prefix.length) : name);
+  if (w.delete) return `delete ${stripPrefix(w.delete)}`;
+  const docPath = w.update?.name ? stripPrefix(w.update.name) : 'unknown';
+  const op = w.currentDocument?.exists === false ? 'create' : 'update';
+  const fields = w.updateMask?.fieldPaths ?? Object.keys(w.update?.fields ?? {});
+  return `${op} ${docPath} [${fields.slice(0, 12).join(',')}${fields.length > 12 ? ',...' : ''}]`;
+}
+
 async function commitWrites(writes: FirestoreCommitWrite[], token: string): Promise<void> {
   const CHUNK_SIZE = 400;
   for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
@@ -890,6 +1066,10 @@ async function commitWrites(writes: FirestoreCommitWrite[], token: string): Prom
     });
     if (!res.ok) {
       const msg = await parseFirestoreError(res);
+      console.error(
+        `Firestore commit failed (${res.status}): ${msg} | writes:`,
+        chunk.slice(0, 15).map(summarizeCommitWrite)
+      );
       throw new FirebaseAuthError(
         `Cloud save failed: ${msg}`,
         res.status === 401 || res.status === 403 ? res.status : 500
@@ -1443,7 +1623,7 @@ export async function fetchPaginatedCollection<T>(
     filters?: Record<string, string | undefined>;
   }
 ): Promise<PaginatedResult<T>> {
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await resolveVerifiedFirebaseClaims(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
   const limit = Math.min(Math.max(params.limit ?? 25, 1), 100);
@@ -1540,7 +1720,7 @@ export async function fetchJobOrderEvents(
   limit = 25,
   cursor?: string | null
 ): Promise<PaginatedResult<ProductionEventLog>> {
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await resolveVerifiedFirebaseClaims(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
   const subPath = `jobOrders/${jobOrderId}/eventLogs`;
@@ -1583,7 +1763,7 @@ export async function fetchRecipeHistory(
   approvals: RecipeApprovalHistoryEntry[];
   revisions: RecipeRevisionSnapshot[];
 }> {
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await resolveVerifiedFirebaseClaims(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
 
@@ -1631,7 +1811,7 @@ export async function flushDatabaseToFirestore(
   nextDb: ManufacturingDatabase,
   token: string
 ): Promise<void> {
-  const decoded = decodeFirebaseToken(token);
+  const decoded = await resolveVerifiedFirebaseClaims(token);
   const uid = decoded.uid;
   const state = getOrCreateUserWorkspace(uid);
 

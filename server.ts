@@ -38,6 +38,7 @@ import {
 import {
   checkAuthRateLimit,
   clearAuthFailures,
+  clearUserLockouts,
   hashPin,
   isEnvAdminConfigured,
   isSetupRequired,
@@ -109,6 +110,196 @@ declare global {
 
 function getClientIp(req: express.Request): string {
   return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+const asyncHandler =
+  (
+    fn: (
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => Promise<void> | void
+  ): express.RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
+interface ScaleGatewayReading {
+  weightKg: number;
+  stable: boolean;
+  simulated: boolean;
+  recordedAtMs: number;
+}
+const lastScaleReadings = new Map<string, ScaleGatewayReading>();
+const SCALE_READING_MAX_AGE_MS = 2 * 60 * 1000;
+
+function recordScaleGatewayReading(
+  firebaseUid: string,
+  scaleId: string,
+  weightKg: number,
+  stable: boolean,
+  simulated: boolean
+): void {
+  if (!Number.isFinite(weightKg)) return;
+  if (lastScaleReadings.size > 1000) {
+    const cutoff = Date.now() - SCALE_READING_MAX_AGE_MS * 2;
+    for (const [k, v] of lastScaleReadings) {
+      if (v.recordedAtMs < cutoff) lastScaleReadings.delete(k);
+    }
+  }
+  lastScaleReadings.set(`${firebaseUid}|${scaleId}`, {
+    weightKg,
+    stable,
+    simulated,
+    recordedAtMs: Date.now()
+  });
+}
+
+async function verifyWeighSource(params: {
+  req: express.Request;
+  db: ReturnType<typeof loadDatabase>;
+  batchId: string;
+  materialId: string;
+  lotId: string;
+  weightKg: number;
+  entryMethod?: 'scale' | 'manual';
+  scaleId?: string;
+  preWeighed?: boolean;
+  fullPack?: boolean;
+  keypadGrantToken?: string;
+}): Promise<{
+  ok: true;
+  scaleObj?: ScaleDevice;
+  labelSuffix: string;
+} | {
+  ok: false;
+  status: number;
+  error: string;
+}> {
+  const { req, db, batchId, materialId, lotId, weightKg, entryMethod, scaleId, preWeighed, fullPack, keypadGrantToken } = params;
+  const checkGrant = () =>
+    verifyKeypadGrantToken(keypadGrantToken, {
+      operatorId: req.authUser!.id,
+      batchId,
+      materialId,
+      lotId,
+      firebaseUid: req.firebaseUid
+    });
+
+  if (fullPack) {
+    const mat = db.materials.find((m) => m.id === materialId);
+    const bagKg = mat?.bagWeightKg;
+    if (!mat || mat.packingUnit === 'Bulk' || typeof bagKg !== 'number' || !Number.isFinite(bagKg) || bagKg <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Full-pack check-off requires a raw material with a registered packing size (non-bulk).'
+      };
+    }
+    if (Math.abs(weightKg - bagKg) > 0.005) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Full-pack weight must match exactly 1 × ${bagKg} kg (${mat.packingUnit ?? 'Bag'}).`
+      };
+    }
+    return {
+      ok: true,
+      labelSuffix: ` · Full Pack Verified (${bagKg} kg ${mat.packingUnit ?? 'Bag'})`
+    };
+  }
+
+  if (preWeighed) {
+    const mat = db.materials.find((m) => m.id === materialId);
+    const bagKg = mat?.bagWeightKg;
+    const isExactBagMultiple =
+      Boolean(mat?.preWeighedBag) &&
+      typeof bagKg === 'number' &&
+      bagKg > 0 &&
+      weightKg > 0 &&
+      Math.abs(weightKg - bagKg * Math.max(1, Math.round(weightKg / bagKg))) <= 0.005;
+
+    if (isExactBagMultiple) {
+      return { ok: true, labelSuffix: ' · Pre-Weighed Pack Verified' };
+    }
+    const grant = checkGrant();
+    if (!grant) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          'Pre-weighed bypass requires a material flagged as pre-weighed with a matching pack-size multiple, or a valid keypad unlock grant.'
+      };
+    }
+    return { ok: true, labelSuffix: ` · Keypad granted by ${grant.authorizedBy}` };
+  }
+
+  const isManualEntry = entryMethod === 'manual' || !scaleId;
+  if (isManualEntry) {
+    const grant = checkGrant();
+    if (!grant) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Manual weight entry requires a valid, unexpired keypad unlock grant for this batch and component.'
+      };
+    }
+    return { ok: true, labelSuffix: ` · Keypad granted by ${grant.authorizedBy}` };
+  }
+
+  const scaleObj = db.scales.find((s) => s.id === scaleId);
+  if (!scaleObj) {
+    return { ok: false, status: 404, error: 'Selected weighing scale not found.' };
+  }
+  const scaleErr = checkScaleEligibility(scaleObj);
+  if (scaleErr) {
+    return { ok: false, status: 400, error: scaleErr };
+  }
+
+  const transport = scaleObj.connectionConfig?.transport;
+  if (transport && transport !== 'Simulated') {
+    const key = `${req.firebaseUid || ''}|${scaleObj.id}`;
+    let reading = lastScaleReadings.get(key);
+    const isStale = !reading || Date.now() - reading.recordedAtMs > SCALE_READING_MAX_AGE_MS;
+    if (isStale) {
+      const validated = validateScaleConnectionConfig(scaleObj.connectionConfig, scaleObj.connectionConfig);
+      if (validated.error || !validated.config) {
+        return { ok: false, status: 400, error: validated.error || 'Scale connection configuration is invalid.' };
+      }
+      const live = await probeAndReadScale(scaleObj.id, validated.config, 0);
+      if (!live.reachable || typeof live.weightKg !== 'number') {
+        return {
+          ok: false,
+          status: 502,
+          error: live.error || `Scale ${scaleObj.name} is unreachable; unlock keypad for manual entry.`
+        };
+      }
+      recordScaleGatewayReading(
+        req.firebaseUid || '',
+        scaleObj.id,
+        live.weightKg,
+        live.stable ?? true,
+        Boolean(live.simulated)
+      );
+      reading = lastScaleReadings.get(key);
+    }
+
+    const maxDiffKg = Math.max((scaleObj.readabilityKg || 0.001) * 5, 0.01);
+    if (!reading || Math.abs(weightKg - reading.weightKg) > maxDiffKg) {
+      const grant = checkGrant();
+      if (!grant) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Submitted weight (${weightKg.toFixed(3)} kg) does not match the latest ${scaleObj.name} reading (${reading ? reading.weightKg.toFixed(3) : 'none'} kg). Capture from the scale or unlock the keypad.`
+        };
+      }
+      return { ok: true, scaleObj, labelSuffix: ` · Keypad granted by ${grant.authorizedBy}` };
+    }
+    return { ok: true, scaleObj, labelSuffix: ' · Gateway Verified' };
+  }
+
+  return { ok: true, scaleObj, labelSuffix: '' };
 }
 
 function getFirebaseToken(req: express.Request): string {
@@ -823,17 +1014,38 @@ app.patch('/api/users/:id', requirePerm('action:userAdmin'), (req, res) => {
   if (nextPin) {
     user.pinHash = hashPin(nextPin);
     user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    clearUserLockouts(user.id, user.badgeBarcode);
   }
 
   recordAudit(db, {
     category: 'Data Exchange',
     entityRef: user.badgeBarcode,
     action: `User Access Updated (${user.role})`,
-    details: `Updated credentials and function ticks (${nextAccess.length} enabled) for ${user.name}${nextPin ? ' (PIN rotated; existing sessions invalidated)' : ''}.`,
+    details: `Updated credentials and function ticks (${nextAccess.length} enabled) for ${user.name}${nextPin ? ' (PIN rotated; existing sessions invalidated; lockouts cleared)' : ''}.`,
     operator: req.authUser!.name
   });
   saveDatabase(db);
   res.json(sanitizeUser(user));
+});
+
+app.post('/api/users/:id/unlock', requirePerm('action:userAdmin'), (req, res) => {
+  const { id } = req.params;
+  const db = loadDatabase();
+  const user = db.users.find((u) => u.id === id);
+  if (!user) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  const clearedCount = clearUserLockouts(user.id, user.badgeBarcode);
+  recordAudit(db, {
+    category: 'Data Exchange',
+    entityRef: user.badgeBarcode,
+    action: 'Account Lockout Cleared',
+    details: `Cleared ${clearedCount} failed-attempt lockout entry(ies) for ${user.name} (${user.role}).`,
+    operator: req.authUser!.name
+  });
+  saveDatabase(db);
+  res.json({ ok: true, userId: user.id, clearedCount });
 });
 
 // Get bounded operational manufacturing state (authenticated, credential hashes stripped)
@@ -1282,7 +1494,7 @@ app.patch(
 );
 
 // Receive a new raw material inventory lot
-app.post('/api/lots', requirePerm('action:receiveLot'), async (req, res) => {
+app.post('/api/lots', requirePerm('action:receiveLot'), asyncHandler(async (req, res) => {
   const body = req.body as Partial<InventoryLot> & { poReference?: string };
   if (!body.materialId || !body.lotCode?.trim() || !body.expiryDate) {
     res.status(400).json({
@@ -1384,10 +1596,10 @@ app.post('/api/lots', requirePerm('action:receiveLot'), async (req, res) => {
 
   saveDatabase(db);
   res.status(201).json(newLot);
-});
+}));
 
 // Update lot QA status or perform an audited inventory adjustment
-app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), async (req, res) => {
+app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     qaStatus?: QaStatus;
@@ -1473,7 +1685,7 @@ app.patch('/api/lots/:id/qa', requirePerm('action:lotQa'), async (req, res) => {
 
   saveDatabase(db);
   res.json(lot);
-});
+}));
 
 function suggestNextRevision(currentRevision: string): string {
   const match = currentRevision.trim().match(/^(.*?)(\d+)(?:\.(\d+))?$/);
@@ -1566,9 +1778,9 @@ app.post('/api/recipes', requirePerm('action:recipeEdit'), (req, res) => {
   }
 
   const requestedStatus: RecipeStatus = body.status || 'Draft';
-  if (requestedStatus === 'Approved' && !hasPermission(actor, 'action:recipeApprove')) {
-    res.status(403).json({
-      error: 'Only QA Officer or Administrator can release a formulation directly in Approved status.'
+  if (requestedStatus !== 'Draft' && requestedStatus !== 'Pending QA') {
+    res.status(400).json({
+      error: 'New formulations can only be created as Draft or Pending QA. Approve them through the QA workflow.'
     });
     return;
   }
@@ -1617,11 +1829,7 @@ app.post('/api/recipes', requirePerm('action:recipeEdit'), (req, res) => {
 
   const nowIso = new Date().toISOString();
   const initialAction: RecipeWorkflowAction =
-    requestedStatus === 'Approved'
-      ? 'Approved'
-      : requestedStatus === 'Pending QA'
-        ? 'Submitted for QA'
-        : 'Created';
+    requestedStatus === 'Pending QA' ? 'Submitted for QA' : 'Created';
 
   const initialHistory: RecipeApprovalHistoryEntry = {
     id: makeId('rah'),
@@ -1665,10 +1873,7 @@ app.post('/api/recipes', requirePerm('action:recipeEdit'), (req, res) => {
           }
         ],
     updatedAt: nowIso.slice(0, 10),
-    approvedBy:
-      requestedStatus === 'Approved'
-        ? body.approvedBy?.trim() || `${actor.name} (${actor.role})`
-        : 'Pending QA Approval',
+    approvedBy: 'Pending QA Approval',
     submittedForQaAt: requestedStatus === 'Pending QA' ? nowIso : undefined,
     submittedForQaBy: requestedStatus === 'Pending QA' ? actor.name : undefined,
     submittedForQaById: requestedStatus === 'Pending QA' ? actor.id : undefined,
@@ -1705,30 +1910,18 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
     return;
   }
 
+  if (recipe.status === 'Archived') {
+    res.status(400).json({
+      error: 'Archived formulations are locked and cannot be modified. Create a new revision instead.'
+    });
+    return;
+  }
+
   if (body.status === 'Approved' && recipe.status !== 'Approved') {
-    if (!hasPermission(actor, 'action:recipeApprove')) {
-      res.status(403).json({
-        error: 'Only QA Officer or Administrator can approve a formulation for production.'
-      });
-      return;
-    }
-    if (recipe.status !== 'Pending QA') {
-      res.status(400).json({
-        error: `Submit formulation for QA review before approving (currently ${recipe.status}).`
-      });
-      return;
-    }
-    const isSelfApproval =
-      (recipe.submittedForQaById && recipe.submittedForQaById === actor.id) ||
-      (!recipe.submittedForQaById &&
-        recipe.submittedForQaBy &&
-        recipe.submittedForQaBy.toLowerCase() === actor.name.toLowerCase());
-    if (isSelfApproval) {
-      res.status(403).json({
-        error: 'Separation of duties: the submitter cannot approve their own formulation.'
-      });
-      return;
-    }
+    res.status(400).json({
+      error: 'Approve formulations through POST /api/recipes/:id/workflow after QA review.'
+    });
+    return;
   }
 
   let nextIngredients: RecipeIngredient[] | undefined;
@@ -1829,7 +2022,6 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
   if (body.targetSpecs) recipe.targetSpecs = body.targetSpecs;
   if (body.storageInstructions) recipe.storageInstructions = body.storageInstructions.trim();
   if (Array.isArray(body.ccpSteps)) recipe.ccpSteps = body.ccpSteps;
-  if (body.approvedBy) recipe.approvedBy = body.approvedBy.trim();
 
   const nowIso = new Date().toISOString();
   recipe.updatedAt = nowIso.slice(0, 10);
@@ -1874,7 +2066,7 @@ app.put('/api/recipes/:id', requirePerm('action:recipeEdit'), (req, res) => {
 });
 
 // Create a new controlled revision snapshot (and optionally restore an archived snapshot into a Draft)
-app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), async (req, res) => {
+app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), asyncHandler(async (req, res) => {
   const actor = req.authUser!;
   const { id } = req.params;
   const body = req.body as {
@@ -1886,6 +2078,12 @@ app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), async (req
   const recipe = db.recipes.find((r) => r.id === id);
   if (!recipe) {
     res.status(404).json({ error: 'Recipe formulation not found.' });
+    return;
+  }
+  if (recipe.status === 'Archived') {
+    res.status(400).json({
+      error: 'Archived formulations are locked and cannot be revised in place.'
+    });
     return;
   }
 
@@ -1978,7 +2176,7 @@ app.post('/api/recipes/:id/revise', requirePerm('action:recipeEdit'), async (req
 
   saveDatabase(db);
   res.json(recipe);
-});
+}));
 
 // Transition recipe approval workflow status (submit_qa | approve | reject | archive)
 app.post('/api/recipes/:id/workflow', requireAuth, (req, res) => {
@@ -2367,7 +2565,7 @@ app.post('/api/job-orders/:id/spawn-batch', requirePerm('action:jobDispatch'), (
 });
 
 // Update Job Order Status (e.g. Open, In Production, QA Hold, Completed, Cancelled; use /hold for On Hold)
-app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), async (req, res) => {
+app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as { status?: JobOrderStatus; notes?: string };
   const VALID_JOB_STATUSES: JobOrderStatus[] = [
@@ -2466,10 +2664,10 @@ app.patch('/api/job-orders/:id/status', requirePerm('action:jobDispatch'), async
 
   saveDatabase(db);
   res.json(jo);
-});
+}));
 
 // Place a Job Order On Hold (before or during weighing) or release Hold to resume
-app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), async (req, res) => {
+app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     action?: 'hold' | 'resume';
@@ -2609,7 +2807,7 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), async (req, 
 
   saveDatabase(db);
   res.json({ jobOrder: jo, affectedBatchIds });
-});
+}));
 
 function verifyFinishJobOrderAuth(
   db: ReturnType<typeof loadDatabase>,
@@ -2698,7 +2896,7 @@ function findNextActiveBatch(
 }
 
 // Fulfill / Finish a Job Order once its active batches are weighed (QA Review / Released)
-app.post('/api/job-orders/:id/fulfill', requireAuth, async (req, res) => {
+app.post('/api/job-orders/:id/fulfill', requireAuth, asyncHandler(async (req, res) => {
   const user = req.authUser;
   if (!user || (!hasPermission(user, 'action:weigh') && !hasPermission(user, 'action:jobDispatch'))) {
     res.status(403).json({
@@ -2847,10 +3045,10 @@ app.post('/api/job-orders/:id/fulfill', requireAuth, async (req, res) => {
     nextBatchId: nextBatch?.id ?? null,
     nextJobOrderId: nextJobOrder?.id ?? null
   });
-});
+}));
 
 // Start / Plan a new production batch with FEFO lot allocation & inventory reservation
-app.post('/api/batches', requirePerm('action:batchManage'), async (req, res) => {
+app.post('/api/batches', requirePerm('action:batchManage'), asyncHandler(async (req, res) => {
   const body = req.body as {
     recipeId?: string;
     jobOrderId?: string;
@@ -3001,7 +3199,7 @@ app.post('/api/batches', requirePerm('action:batchManage'), async (req, res) => 
 
   saveDatabase(db);
   res.status(201).json(newBatch);
-});
+}));
 
 // Record or update a specific SOP production step on a batch
 app.patch('/api/batches/:id/steps/:stepId', requirePerm('action:weigh'), (req, res) => {
@@ -3017,6 +3215,10 @@ app.patch('/api/batches/:id/steps/:stepId', requirePerm('action:weigh'), (req, r
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
     res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot update production steps on a ${batch.status} batch.` });
     return;
   }
 
@@ -3053,7 +3255,7 @@ app.patch('/api/batches/:id/steps/:stepId', requirePerm('action:weigh'), (req, r
 });
 
 // Record actual weigh-out quantity for an allocated ingredient lot
-app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
+app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     materialId?: string;
@@ -3063,6 +3265,7 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     verified?: boolean;
     scaleId?: string;
     preWeighed?: boolean;
+    fullPack?: boolean;
     entryMethod?: 'scale' | 'manual';
     keypadGrantToken?: string;
     operatorNotes?: string;
@@ -3220,40 +3423,29 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
     return;
   }
 
-  const isPreWeighed = Boolean(body.preWeighed);
-  const isManualEntry =
-    body.entryMethod === 'manual' || (!isPreWeighed && !body.scaleId);
-
-  if (isManualEntry) {
-    const grant = verifyKeypadGrantToken(body.keypadGrantToken, {
-      operatorId: req.authUser!.id,
-      batchId: batch.id,
-      materialId: alloc.materialId,
-      lotId: lotEntry.lotId,
-      firebaseUid: req.firebaseUid
-    });
-    if (!grant) {
-      res.status(403).json({
-        error: 'Manual weight entry requires a valid, unexpired keypad unlock grant for this batch and component.'
-      });
-      return;
-    }
-    authorizerLabel = `${authorizerLabel} · Keypad granted by ${grant.authorizedBy}`;
-  }
-
-  const scaleObj =
-    !isPreWeighed && body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
-  if (!isPreWeighed && body.scaleId && !scaleObj) {
-    res.status(404).json({ error: 'Selected weighing scale not found.' });
+  const isFullPack = Boolean(body.fullPack);
+  const isPreWeighed = Boolean(body.preWeighed) || isFullPack;
+  const weighSource = await verifyWeighSource({
+    req,
+    db,
+    batchId: batch.id,
+    materialId: alloc.materialId,
+    lotId: lotEntry.lotId,
+    weightKg: actualKg,
+    entryMethod: body.entryMethod,
+    scaleId: body.scaleId,
+    preWeighed: isPreWeighed,
+    fullPack: isFullPack,
+    keypadGrantToken: body.keypadGrantToken
+  });
+  if (!weighSource.ok) {
+    res.status(weighSource.status).json({ error: weighSource.error });
     return;
   }
-  if (scaleObj) {
-    const scaleErr = checkScaleEligibility(scaleObj);
-    if (scaleErr) {
-      res.status(400).json({ error: scaleErr });
-      return;
-    }
+  if (weighSource.labelSuffix) {
+    authorizerLabel = `${authorizerLabel}${weighSource.labelSuffix}`;
   }
+  const scaleObj = weighSource.scaleObj;
 
   // Enforce tolerance window on the server
   const tolerancePct = Number.isFinite(alloc.tolerancePct) && alloc.tolerancePct > 0 ? alloc.tolerancePct : 0.5;
@@ -3281,6 +3473,8 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
   }
   if (!isPreWeighed && body.scaleId) {
     lotEntry.scaleId = body.scaleId;
+  } else if (isFullPack) {
+    lotEntry.scaleId = 'FULL-PACK';
   } else if (isPreWeighed) {
     lotEntry.scaleId = 'PRE-WEIGHED-BAG';
   }
@@ -3337,7 +3531,7 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), (req, res) => {
 
   saveDatabase(db);
   res.json(batch);
-});
+}));
 
 // Update individual raw material weighing tolerance on an active batch allocation
 app.patch(
@@ -3402,7 +3596,7 @@ app.patch(
 );
 
 // Partial weighing: confirm partial weight on current lot and split remainder onto another Released lot
-app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, res) => {
+app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     materialId?: string;
@@ -3411,8 +3605,10 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
     partialKg?: number;
     nextLotId?: string;
     scaleId?: string;
+    fullPack?: boolean;
     entryMethod?: 'scale' | 'manual';
     keypadGrantToken?: string;
+    operatorNotes?: string;
   };
 
   const db = loadDatabase();
@@ -3446,35 +3642,7 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
     return;
   }
 
-  if (body.entryMethod === 'manual') {
-    const grant = verifyKeypadGrantToken(body.keypadGrantToken, {
-      operatorId: req.authUser!.id,
-      batchId: batch.id,
-      materialId: alloc.materialId,
-      lotId: lotEntry.lotId,
-      firebaseUid: req.firebaseUid
-    });
-    if (!grant) {
-      res.status(403).json({
-        error: 'Manual partial weight entry requires a valid keypad unlock grant for this batch and component.'
-      });
-      return;
-    }
-  }
-
-  const scaleObj = body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
-  if (body.scaleId && !scaleObj) {
-    res.status(404).json({ error: 'Selected weighing scale not found.' });
-    return;
-  }
-  if (scaleObj) {
-    const scaleErr = checkScaleEligibility(scaleObj);
-    if (scaleErr) {
-      res.status(400).json({ error: scaleErr });
-      return;
-    }
-  }
-
+  const isFullPack = Boolean(body.fullPack);
   const partialKg = roundKg(Number(body.partialKg));
   if (!Number.isFinite(partialKg) || partialKg <= 0 || partialKg >= lotEntry.allocatedKg) {
     res.status(400).json({
@@ -3483,12 +3651,33 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
     return;
   }
 
+  const partialSource = await verifyWeighSource({
+    req,
+    db,
+    batchId: batch.id,
+    materialId: alloc.materialId,
+    lotId: lotEntry.lotId,
+    weightKg: partialKg,
+    entryMethod: body.entryMethod,
+    scaleId: body.scaleId,
+    preWeighed: isFullPack,
+    fullPack: isFullPack,
+    keypadGrantToken: body.keypadGrantToken
+  });
+  if (!partialSource.ok) {
+    res.status(partialSource.status).json({ error: partialSource.error });
+    return;
+  }
+
   const remainderKg = roundKg(lotEntry.allocatedKg - partialKg);
   const currentLot = db.lots.find((l) => l.id === lotEntry.lotId);
+  const matForPack = isFullPack ? db.materials.find((m) => m.id === alloc.materialId) : undefined;
 
-  // Locate next Released lot with enough free stock
+  // Locate next Released lot with enough free stock (for full-pack check-off, stay on the same lot unless explicitly overridden)
   let nextLot = body.nextLotId
     ? db.lots.find((l) => l.id === body.nextLotId && l.materialId === alloc.materialId)
+    : isFullPack
+    ? currentLot
     : db.lots
         .filter(
           (l) =>
@@ -3525,12 +3714,24 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
   if (!lotEntry.entryId) {
     lotEntry.entryId = makeId('le');
   }
+  const confirmedPacksSoFar = alloc.lotsUsed.filter((l) => l.verified && l.scaleId === 'FULL-PACK').length;
+  const packUnitLabel = matForPack?.packingUnit ?? 'Bag';
+  const noteTrimmed = body.operatorNotes?.trim();
+
   lotEntry.allocatedKg = partialKg;
   lotEntry.actualWeighedKg = partialKg;
   lotEntry.verified = true;
   lotEntry.verifiedAt = new Date().toISOString();
   lotEntry.verifiedBy = op;
-  lotEntry.scaleId = body.scaleId;
+  if (isFullPack) {
+    lotEntry.preWeighed = true;
+    lotEntry.scaleId = 'FULL-PACK';
+    lotEntry.operatorNotes =
+      noteTrimmed || `Full pack #${confirmedPacksSoFar + 1} (${partialKg} kg ${packUnitLabel})`;
+  } else {
+    lotEntry.scaleId = body.scaleId;
+    if (noteTrimmed) lotEntry.operatorNotes = noteTrimmed;
+  }
   lotEntry.partialWeighCount = (lotEntry.partialWeighCount ?? 0) + 1;
 
   const existingSecond = alloc.lotsUsed.find(
@@ -3548,15 +3749,35 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
       allocatedKg: remainderKg,
       verified: false,
       unitCostPerKg: nextLot.unitCostPerKg,
-      partialWeighCount: 1
+      partialWeighCount: (lotEntry.partialWeighCount ?? 1)
     });
   }
+
+  const totalLots = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
+  const verifiedLots = batch.allocations.reduce(
+    (s, a) => s + a.lotsUsed.filter((l) => l.verified).length,
+    0
+  );
+  const weighStep = batch.stepRecords.find((s) => s.phase === 'Ingredient Weighing');
+  if (weighStep) {
+    weighStep.actualObservation = `${verifiedLots} of ${totalLots} allocated entries weighed & verified`;
+    weighStep.status = verifiedLots === totalLots ? 'Completed' : 'In Progress';
+    weighStep.operator = op;
+    weighStep.recordedAt = new Date().toISOString();
+  }
+  batch.collationItems = buildCollationItems(batch, false);
+  batch.collationVerified =
+    batch.collationItems.length > 0 && batch.collationItems.every((c) => c.collated);
 
   appendJobEvent(db, batch.jobOrderId, {
     batchNumber: batch.batchNumber,
     phase: 'Ingredient Weighing',
-    action: `Partial Weigh Split: ${alloc.materialName}`,
-    details: `Confirmed ${partialKg.toFixed(3)} kg from ${lotEntry.lotCode}; split remaining ${remainderKg.toFixed(3)} kg onto ${nextLot.lotCode}.`,
+    action: isFullPack
+      ? `Full ${packUnitLabel} Confirmed: ${alloc.materialName}`
+      : `Partial Weigh Split: ${alloc.materialName}`,
+    details: isFullPack
+      ? `Confirmed 1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) from ${lotEntry.lotCode}; remaining balance ${remainderKg.toFixed(3)} kg on ${nextLot.lotCode}.`
+      : `Confirmed ${partialKg.toFixed(3)} kg from ${lotEntry.lotCode}; split remaining ${remainderKg.toFixed(3)} kg onto ${nextLot.lotCode}.`,
     operator: op,
     status: 'Completed'
   });
@@ -3564,14 +3785,18 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), (req, re
   recordAudit(db, {
     category: 'Weighing',
     entityRef: batch.batchNumber,
-    action: `Partial Weighing Split (${alloc.materialName})`,
-    details: `${partialKg.toFixed(3)} kg on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg split to ${nextLot.lotCode}`,
+    action: isFullPack
+      ? `Full Pack Confirmed (${alloc.materialName})`
+      : `Partial Weighing Split (${alloc.materialName})`,
+    details: isFullPack
+      ? `1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg remaining on ${nextLot.lotCode}`
+      : `${partialKg.toFixed(3)} kg on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg split to ${nextLot.lotCode}`,
     operator: op
   });
 
   saveDatabase(db);
   res.json(batch);
-});
+}));
 
 // ProRecipe XT Overdosage Recalculation across the entire recipe
 app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRecalc'), (req, res) => {
@@ -3954,6 +4179,10 @@ app.patch('/api/batches/:id/pause', requirePerm('action:weigh'), (req, res) => {
     res.status(404).json({ error: 'Batch run not found.' });
     return;
   }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot pause or resume a ${batch.status} batch.` });
+    return;
+  }
 
   const nextPaused = typeof body.paused === 'boolean' ? body.paused : !batch.paused;
   if (!nextPaused) {
@@ -4006,6 +4235,10 @@ app.patch('/api/batches/:id/picking', requirePerm('action:weigh'), (req, res) =>
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
     res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot update picking checks on a ${batch.status} batch.` });
     return;
   }
   const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
@@ -4080,6 +4313,10 @@ app.patch('/api/batches/:id/collation', requirePerm('action:weigh'), (req, res) 
   const batch = db.batches.find((b) => b.id === id);
   if (!batch) {
     res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot update collation checks on a ${batch.status} batch.` });
     return;
   }
   const joHoldError = getJobOrderHoldError(db, batch.jobOrderId);
@@ -4176,6 +4413,10 @@ app.patch('/api/batches/:id/second-signature', requirePerm('action:overdoseRecal
     res.status(404).json({ error: 'Batch run not found.' });
     return;
   }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot record a second signature on a ${batch.status} batch.` });
+    return;
+  }
 
   const primaryUser = req.authUser!;
   const secondCheck = verifySecondSignerPin(
@@ -4241,6 +4482,10 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
     res.status(404).json({ error: 'Batch run not found.' });
     return;
   }
+  if (batch.status === 'Released' || batch.status === 'Rejected' || batch.status === 'Cancelled') {
+    res.status(400).json({ error: `Cannot update CCP logs on a ${batch.status} batch.` });
+    return;
+  }
 
   if (typeof body.preOpSanitationPassed === 'boolean') {
     batch.preOpSanitationPassed = body.preOpSanitationPassed;
@@ -4282,7 +4527,7 @@ app.patch('/api/batches/:id/ccp', requirePerm('action:weigh'), (req, res) => {
 
 // Complete batch execution: deduct inventory, release reservations, log StockMovements, move to QA Review
 // Optionally fulfill the linked Job Order when all its active batches are finished
-app.post('/api/batches/:id/complete', requirePerm('action:weigh'), async (req, res) => {
+app.post('/api/batches/:id/complete', requirePerm('action:weigh'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     actualYieldKg?: number;
@@ -4483,10 +4728,10 @@ app.post('/api/batches/:id/complete', requirePerm('action:weigh'), async (req, r
     jobOrderFulfilled,
     nextBatchId: sameJoNext?.id ?? otherJoNext?.id ?? null
   });
-});
+}));
 
 // QA Release or Reject a completed batch
-app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), async (req, res) => {
+app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = req.body as {
     decision?: 'Released' | 'Rejected';
@@ -4575,7 +4820,7 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), a
     });
 
     const jo = db.jobOrders.find((j) => j.id === batch.jobOrderId);
-    if (jo) {
+    if (jo && jo.status !== 'Completed' && jo.status !== 'Cancelled') {
       const joBatches = db.batches.filter(
         (b) => b.jobOrderId === jo.id && b.status !== 'Cancelled'
       );
@@ -4607,10 +4852,10 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), a
 
   saveDatabase(db);
   res.json(batch);
-});
+}));
 
 // Cancel an active/planned batch and release reserved stock
-app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), async (req, res) => {
+app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const firebaseToken = getFirebaseToken(req);
   if (firebaseToken) {
@@ -4657,7 +4902,7 @@ app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), async (re
 
   saveDatabase(db);
   res.json(batch);
-});
+}));
 
 // Scale calibration & routine verification test (GWP™ / OIML R76 / NTEP HB44)
 app.post('/api/scales/:id/calibrate', requirePerm('action:calibrateScale'), (req, res) => {
@@ -5016,7 +5261,7 @@ app.put('/api/scales/:id/connection', requirePerm('action:scaleConfig'), (req, r
 });
 
 // Test LAN / Modbus scale connection and inspect raw TX/RX frame
-app.post('/api/scales/:id/test', requirePerm('action:calibrateScale'), async (req, res) => {
+app.post('/api/scales/:id/test', requirePerm('action:calibrateScale'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const db = loadDatabase();
   const scale = db.scales.find((s) => s.id === id);
@@ -5050,10 +5295,10 @@ app.post('/api/scales/:id/test', requirePerm('action:calibrateScale'), async (re
   }
 
   res.json(result);
-});
+}));
 
 // Read live weight from configured LAN / Modbus scale
-app.post('/api/scales/:id/read', requirePerm('action:weigh'), async (req, res) => {
+app.post('/api/scales/:id/read', requirePerm('action:weigh'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const db = loadDatabase();
   const scale = db.scales.find((s) => s.id === id);
@@ -5091,6 +5336,14 @@ app.post('/api/scales/:id/read', requirePerm('action:weigh'), async (req, res) =
     saveDatabase(db);
   }
 
+  recordScaleGatewayReading(
+    req.firebaseUid || '',
+    scale.id,
+    result.weightKg ?? 0,
+    result.stable ?? true,
+    Boolean(result.simulated)
+  );
+
   res.json({
     scaleId: scale.id,
     simulated: result.simulated,
@@ -5103,10 +5356,10 @@ app.post('/api/scales/:id/read', requirePerm('action:weigh'), async (req, res) =
     rawRx: result.rawRx,
     timestamp: result.testedAt
   });
-});
+}));
 
 // Send hardware Zero or Tare command to configured scale
-app.post('/api/scales/:id/command', requirePerm('action:weigh'), async (req, res) => {
+app.post('/api/scales/:id/command', requirePerm('action:weigh'), asyncHandler(async (req, res) => {
   const { id } = req.params;
   const body = (req.body || {}) as { command?: string };
   const cmd = body.command === 'ZERO' || body.command === 'TARE' ? body.command : null;
@@ -5138,10 +5391,10 @@ app.post('/api/scales/:id/command', requirePerm('action:weigh'), async (req, res
   }
 
   res.json(execRes);
-});
+}));
 
 // Import master materials, inventory lots, or production job orders (CSV / ERP/MES interface)
-app.post('/api/import', requireAuth, async (req, res) => {
+app.post('/api/import', requireAuth, asyncHandler(async (req, res) => {
   const body = req.body as {
     kind?: 'materials' | 'lots' | 'jobOrders';
     records?: Record<string, unknown>[];
@@ -5428,7 +5681,7 @@ app.post('/api/import', requireAuth, async (req, res) => {
 
   saveDatabase(db);
   res.json({ importedCount, skippedCount, errors: errors.slice(0, 10) });
-});
+}));
 
 function escapeXml(val: unknown): string {
   return String(val ?? '')
@@ -5440,7 +5693,7 @@ function escapeXml(val: unknown): string {
 }
 
 // Export consumption, jobs & audit data in ProRecipe XT XML format
-app.get('/api/export/xml', requirePerm('action:complianceExport'), async (req, res) => {
+app.get('/api/export/xml', requirePerm('action:complianceExport'), asyncHandler(async (req, res) => {
   const firebaseToken = getFirebaseToken(req);
   const db = loadDatabase();
   const batches = firebaseToken
@@ -5472,6 +5725,15 @@ app.get('/api/export/xml', requirePerm('action:complianceExport'), async (req, r
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="batchledger-export-${localTodayIso()}.xml"`);
   res.send(xml);
+}));
+
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  const status = err instanceof FirebaseAuthError ? err.statusCode : 500;
+  res.status(status).json({
+    error: err instanceof Error ? err.message : 'Unexpected server error.'
+  });
 });
 
 async function startServer() {

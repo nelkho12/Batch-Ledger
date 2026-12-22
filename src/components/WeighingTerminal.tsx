@@ -42,7 +42,9 @@ import type {
   WorkstationUser
 } from '../types';
 import {
+  computePackBreakdown,
   displayToKg,
+  formatPackingSize,
   formatWeight,
   formatWeightNumber,
   formatWeightPlain
@@ -85,6 +87,7 @@ interface WeighTargetRow {
   tolerancePct: number;
   verified: boolean;
   actualWeighedKg?: number;
+  joSeq?: number;
 }
 
 function getRowKey(r: Pick<WeighTargetRow, 'batchId' | 'materialId' | 'lotId' | 'entryId'>): string {
@@ -114,8 +117,7 @@ export function WeighingTerminal({
   const showSopStrip = !isTouchscreen || !touchSettings ? true : touchSettings.showSopStrip;
   const showJobOrderProgress =
     !isTouchscreen || !touchSettings ? true : touchSettings.showJobOrderProgress;
-  const showLoadCellControls =
-    !isTouchscreen || !touchSettings ? true : touchSettings.showLoadCellControls;
+  const showLoadCellControls = touchSettings ? touchSettings.showLoadCellControls : true;
   const showManualKeypad =
     !isTouchscreen || !touchSettings ? true : touchSettings.showManualKeypad;
   const showOperatorNotes =
@@ -177,21 +179,41 @@ export function WeighingTerminal({
         : [batch];
 
     const rows: WeighTargetRow[] = [];
-    let componentIdx = 0;
     for (const b of sourceBatches) {
-      for (const alloc of b.allocations) {
+      const linkedJo =
+        (b.jobOrderId ? db.jobOrders.find((j) => j.id === b.jobOrderId) : undefined) ??
+        (b.jobNumber ? db.jobOrders.find((j) => j.jobNumber === b.jobNumber) : undefined);
+      const recObj = db.recipes.find((r) => r.id === (linkedJo?.recipeId ?? b.recipeId));
+      const joOrderMap = new Map<string, number>();
+      if (recObj) {
+        recObj.ingredients.forEach((ing, i) => {
+          if (!joOrderMap.has(ing.materialId)) {
+            joOrderMap.set(ing.materialId, i);
+          }
+        });
+      }
+
+      const orderedAllocs = b.allocations
+        .map((alloc, origIdx) => ({
+          alloc,
+          orderIdx: joOrderMap.get(alloc.materialId) ?? 10000 + origIdx
+        }))
+        .sort((a, z) => a.orderIdx - z.orderIdx);
+
+      let componentIdx = 0;
+      for (const { alloc, orderIdx } of orderedAllocs) {
         if (weighMode === 'horizontal' && campaignMaterialId && alloc.materialId !== campaignMaterialId) {
           continue;
         }
         componentIdx += 1;
+        const joSeq = orderIdx < 10000 ? orderIdx + 1 : componentIdx;
         const mat = db.materials.find((m) => m.id === alloc.materialId);
         const activePct = mat?.activeContentPct ?? 100;
-        const recObj = db.recipes.find((r) => r.id === b.recipeId);
         const shouldMask = Boolean(
           recObj?.confidential && activeUser.role === 'Weighing Operator'
         );
         const safeName = shouldMask
-          ? `Confidential Component #${componentIdx}`
+          ? `Confidential Component #${joSeq}`
           : alloc.materialName;
         for (const l of alloc.lotsUsed) {
           rows.push({
@@ -213,13 +235,14 @@ export function WeighingTerminal({
             activeContentPct: activePct,
             tolerancePct: alloc.tolerancePct,
             verified: l.verified,
-            actualWeighedKg: l.actualWeighedKg
+            actualWeighedKg: l.actualWeighedKg,
+            joSeq
           });
         }
       }
     }
     return rows;
-  }, [weighMode, campaignMaterialId, batch, db.batches, db.materials, db.recipes, activeUser.role]);
+  }, [weighMode, campaignMaterialId, batch, db.batches, db.jobOrders, db.materials, db.recipes, activeUser.role]);
 
   const [selectedKey, setSelectedKey] = useState<string>('');
   const selectedRowIndex = useMemo(() => {
@@ -233,6 +256,41 @@ export function WeighingTerminal({
   const selectedRow = selectedRowIndex >= 0 ? queueRows[selectedRowIndex] : undefined;
   const currentRowKey = selectedRow ? getRowKey(selectedRow) : '';
   const isFreeWeigh = !batch || !selectedRow;
+
+  const groupedQueueCards = useMemo(() => {
+    const groups = new Map<string, WeighTargetRow[]>();
+    for (const row of queueRows) {
+      const groupKey = `${row.batchId}:${row.materialId}`;
+      const existing = groups.get(groupKey);
+      if (existing) {
+        existing.push(row);
+      } else {
+        groups.set(groupKey, [row]);
+      }
+    }
+
+    return Array.from(groups.entries()).map(([groupKey, rows]) => {
+      const primaryRow = rows.find((r) => !r.verified) ?? rows[rows.length - 1];
+      const allVerified = rows.every((r) => r.verified);
+      const totalAllocatedKg =
+        Math.round(rows.reduce((sum, r) => sum + r.allocatedKg, 0) * 1000) / 1000;
+      const verifiedWeighedKg =
+        Math.round(
+          rows.reduce((sum, r) => sum + (r.verified ? r.actualWeighedKg ?? r.allocatedKg : 0), 0) *
+            1000
+        ) / 1000;
+      const distinctLots = Array.from(new Set(rows.map((r) => r.lotCode)));
+      return {
+        groupKey,
+        rows,
+        primaryRow,
+        allVerified,
+        totalAllocatedKg,
+        verifiedWeighedKg,
+        distinctLots
+      };
+    });
+  }, [queueRows]);
 
   const activeMaterial = db.materials.find((m) => m.id === selectedRow?.materialId);
   const activeLot = db.lots.find((l) => l.id === selectedRow?.lotId);
@@ -262,6 +320,47 @@ export function WeighingTerminal({
     }
     return selectedRow.allocatedKg;
   }, [selectedRow, usePotencyTarget, checkWeighEnabled, checkWeighTargetKg]);
+
+  const selectedPackInfo = useMemo(() => {
+    if (!targetBatch || !selectedRow || !activeMaterial) return null;
+    const alloc = targetBatch.allocations.find((a) => a.materialId === selectedRow.materialId);
+    const confirmedFullPacks = alloc
+      ? alloc.lotsUsed.filter((l) => l.verified && l.scaleId === 'FULL-PACK').length
+      : 0;
+    const confirmedFullPackKg = alloc
+      ? alloc.lotsUsed
+          .filter((l) => l.verified && l.scaleId === 'FULL-PACK')
+          .reduce((s, l) => s + (l.actualWeighedKg ?? l.allocatedKg), 0)
+      : 0;
+    const breakdown = computePackBreakdown(
+      selectedRow.allocatedKg,
+      activeMaterial.bagWeightKg,
+      activeMaterial.packingUnit
+    );
+    const packSizeLabel = formatPackingSize(
+      activeMaterial.bagWeightKg,
+      activeMaterial.packingUnit,
+      weightUnit
+    );
+    const totalPlannedPacks = confirmedFullPacks + (breakdown?.fullPacks ?? 0);
+    const unitLabel = breakdown?.unitLabel ?? activeMaterial.packingUnit ?? 'Bag';
+    const isOnlyBalanceLeft =
+      confirmedFullPacks > 0 && !selectedRow.verified && !(breakdown?.hasFullPacks);
+
+    if (!breakdown?.hasFullPacks && !isOnlyBalanceLeft) {
+      return null;
+    }
+
+    return {
+      breakdown,
+      packSizeLabel,
+      unitLabel,
+      confirmedFullPacks,
+      confirmedFullPackKg: Math.round(confirmedFullPackKg * 1000) / 1000,
+      totalPlannedPacks,
+      isOnlyBalanceLeft
+    };
+  }, [targetBatch, selectedRow, activeMaterial, weightUnit]);
 
   const availableScales = db.scales.length > 0 ? db.scales : [DEFAULT_FALLBACK_SCALE];
   const hasConfiguredScales = db.scales.length > 0;
@@ -700,7 +799,7 @@ export function WeighingTerminal({
         scaleId: asPreWeighed ? undefined : activeScale?.id,
         preWeighed: asPreWeighed,
         entryMethod: asPreWeighed ? undefined : lastEntryMethod,
-        keypadGrantToken: !asPreWeighed && lastEntryMethod === 'manual' ? keypadGrantToken ?? undefined : undefined,
+        keypadGrantToken: (asPreWeighed || lastEntryMethod === 'manual') ? keypadGrantToken ?? undefined : undefined,
         operatorNotes: operatorNote.trim() || undefined
       });
       lockKeypad();
@@ -716,6 +815,127 @@ export function WeighingTerminal({
       advanceToNextPending(confirmedKey);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to confirm weight.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmFullPack = async (overrideRow?: WeighTargetRow) => {
+    const row = overrideRow ?? selectedRow;
+    if (!row || !targetBatch) return;
+    const rowMat = db.materials.find((m) => m.id === row.materialId);
+    const breakdown = computePackBreakdown(
+      row.allocatedKg,
+      rowMat?.bagWeightKg,
+      rowMat?.packingUnit
+    );
+    if (!breakdown?.hasFullPacks) return;
+
+    const alloc = targetBatch.allocations.find((a) => a.materialId === row.materialId);
+    const confirmedFullPacks = alloc
+      ? alloc.lotsUsed.filter((l) => l.verified && l.scaleId === 'FULL-PACK').length
+      : 0;
+    const totalPlannedPacks = confirmedFullPacks + breakdown.fullPacks;
+    const unitLabel = breakdown.unitLabel;
+    const confirmedKey = getRowKey(row);
+    const packKg = breakdown.packSizeKg;
+    const isFinalExactPack = row.allocatedKg <= packKg + 0.005;
+
+    setSelectedKey(confirmedKey);
+    setErrorMsg(null);
+    setSaving(true);
+    setAutoAcceptCountdown(null);
+    try {
+      const nextPackNum = confirmedFullPacks + 1;
+      const packLabel = `${formatWeight(packKg, weightUnit, 2)} ${unitLabel}`;
+      if (isFinalExactPack) {
+        await api.weighBatchIngredient(row.batchId, {
+          materialId: row.materialId,
+          lotId: row.lotId,
+          entryId: row.entryId,
+          actualWeighedKg: packKg,
+          verified: true,
+          preWeighed: true,
+          fullPack: true,
+          operator: activeUser.name,
+          operatorNotes:
+            operatorNote.trim() || `Full pack #${nextPackNum} (${packKg} kg ${unitLabel})`
+        });
+        lockKeypad();
+        setLastEntryMethod('scale');
+        await onRefresh();
+        if (autoPrintLabel) {
+          handlePrintWeighLabel({
+            ...row,
+            actualWeighedKg: packKg,
+            verified: true
+          });
+        }
+        setBarcodeFeedback(
+          `Confirmed ${packLabel} (${nextPackNum}/${totalPlannedPacks}) — ingredient complete.`
+        );
+        advanceToNextPending(confirmedKey);
+      } else {
+        const updatedBatch = await api.partialWeighBatchIngredient(row.batchId, {
+          materialId: row.materialId,
+          lotId: row.lotId,
+          entryId: row.entryId,
+          partialKg: packKg,
+          fullPack: true,
+          nextLotId: row.lotId,
+          operator: activeUser.name,
+          operatorNotes:
+            operatorNote.trim() || `Full pack #${nextPackNum} (${packKg} kg ${unitLabel})`
+        });
+        lockKeypad();
+        setLastEntryMethod('scale');
+
+        const updatedAlloc = updatedBatch.allocations.find(
+          (a) => a.materialId === row.materialId
+        );
+        const nextPendingEntry =
+          updatedAlloc?.lotsUsed.find(
+            (l) => !l.verified && l.lotId === row.lotId && l.entryId !== row.entryId
+          ) ?? updatedAlloc?.lotsUsed.find((l) => !l.verified);
+
+        await onRefresh();
+
+        if (nextPendingEntry) {
+          setSelectedKey(
+            getRowKey({
+              batchId: updatedBatch.id,
+              materialId: row.materialId,
+              lotId: nextPendingEntry.lotId,
+              entryId: nextPendingEntry.entryId
+            })
+          );
+          const remKg = nextPendingEntry.allocatedKg;
+          const remBreakdown = computePackBreakdown(
+            remKg,
+            rowMat?.bagWeightKg,
+            rowMat?.packingUnit
+          );
+          if (remBreakdown?.hasFullPacks) {
+            setBarcodeFeedback(
+              `Confirmed ${packLabel} (${nextPackNum}/${totalPlannedPacks}) — ${remBreakdown.fullPacks} more ${unitLabel.toLowerCase()}${
+                remBreakdown.remainderKg > 0
+                  ? ` + ${formatWeight(remBreakdown.remainderKg, weightUnit, 2)} balance`
+                  : ''
+              } left.`
+            );
+          } else {
+            setBarcodeFeedback(
+              `Confirmed all ${nextPackNum} × ${packLabel} — weigh remaining ${formatWeight(remKg, weightUnit, 3)} balance on scale.`
+            );
+          }
+        } else {
+          setBarcodeFeedback(
+            `Confirmed ${packLabel} (${nextPackNum}/${totalPlannedPacks}).`
+          );
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to confirm full pack.');
     } finally {
       setSaving(false);
     }
@@ -768,7 +988,7 @@ export function WeighingTerminal({
           scaleId: asPreWeighed ? undefined : activeScale?.id,
           preWeighed: asPreWeighed,
           entryMethod: asPreWeighed ? undefined : lastEntryMethod,
-          keypadGrantToken: !asPreWeighed && lastEntryMethod === 'manual' ? keypadGrantToken ?? undefined : undefined,
+          keypadGrantToken: (asPreWeighed || lastEntryMethod === 'manual') ? keypadGrantToken ?? undefined : undefined,
           operatorNotes: reweighReason.trim() || operatorNote.trim() || undefined,
           authUserId: reweighAuthUserId,
           authPassword: reweighPassword.trim()
@@ -2711,6 +2931,65 @@ export function WeighingTerminal({
                     </div>
                   )}
 
+                  {/* Auto-Detected Full-Pack Check-Off & Balance Guidance */}
+                  {!isFreeWeigh && targetBatch && selectedRow && !selectedRow.verified && (
+                    selectedPackInfo ? (
+                      selectedPackInfo.breakdown?.hasFullPacks ? (
+                        <div className="p-3.5 rounded border-2 border-[#0047B3]/35 bg-blue-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="space-y-1 text-xs min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900">
+                                Auto-Detected Packing: {selectedPackInfo.packSizeLabel}
+                              </span>
+                              <span className="font-mono font-bold px-2 py-0.5 rounded bg-white border border-[#0047B3]/30 text-[#0047B3] tabular-nums">
+                                {selectedPackInfo.confirmedFullPacks} / {selectedPackInfo.totalPlannedPacks} {selectedPackInfo.unitLabel}{selectedPackInfo.totalPlannedPacks === 1 ? '' : 's'}
+                              </span>
+                            </div>
+                            <div className="text-slate-700 font-mono tabular-nums">
+                              {selectedPackInfo.breakdown.fullPacks} × {formatWeight(selectedPackInfo.breakdown.packSizeKg, weightUnit, 2)} {selectedPackInfo.unitLabel} remaining
+                              {selectedPackInfo.breakdown.remainderKg > 0
+                                ? ` + ${formatWeight(selectedPackInfo.breakdown.remainderKg, weightUnit, 2)} balance to weigh on scale`
+                                : ' (exact full packs — no balance weigh needed)'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={saving || targetBatch.paused}
+                            onClick={() => void handleConfirmFullPack()}
+                            className="touch-key min-h-[52px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold bg-[#0047B3] hover:bg-[#003380] border border-[#003380] text-white rounded disabled:opacity-40 shadow-sm whitespace-nowrap shrink-0"
+                          >
+                            <PackageCheck className="w-5 h-5" />
+                            <span>
+                              Confirm 1 × {formatWeight(selectedPackInfo.breakdown.packSizeKg, weightUnit, 2)} {selectedPackInfo.unitLabel} (
+                              {selectedPackInfo.confirmedFullPacks + 1}/{selectedPackInfo.totalPlannedPacks})
+                            </span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="px-4 py-2.5 rounded border border-emerald-300 bg-emerald-50 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
+                          <span className="inline-flex items-center gap-2 font-semibold">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span>
+                              All {selectedPackInfo.confirmedFullPacks} × {selectedPackInfo.packSizeLabel ?? selectedPackInfo.unitLabel} confirmed ({formatWeight(selectedPackInfo.confirmedFullPackKg, weightUnit, 2)})
+                            </span>
+                          </span>
+                          <span className="font-mono font-semibold text-emerald-800">
+                            Weigh balance {formatWeight(selectedRow.allocatedKg, weightUnit, 3)} on {activeScale?.name}
+                          </span>
+                        </div>
+                      )
+                    ) : (
+                      activeMaterial &&
+                      activeMaterial.packingUnit !== 'Bulk' &&
+                      (!activeMaterial.bagWeightKg || activeMaterial.bagWeightKg <= 0) &&
+                      selectedRow.allocatedKg >= 10 && (
+                        <div className="px-3.5 py-2 rounded border border-slate-200 bg-slate-50 text-[11px] text-slate-600">
+                          No packing size set for <span className="font-semibold text-slate-800">{activeMaterial.name}</span>. Set its Packing Size (e.g. 25 kg or 50 kg per bag) in Inventory to enable full-pack check-off buttons.
+                        </div>
+                      )
+                    )
+                  )}
+
                   <div className="flex flex-col sm:flex-row gap-2.5">
                     <button
                       type="button"
@@ -2901,7 +3180,8 @@ export function WeighingTerminal({
                   : 'Component Weigh Queue'}
               </h3>
               <p className="text-xs text-slate-600 font-mono tabular-nums">
-                {queueRows.filter((r) => r.verified).length} / {queueRows.length} components verified
+                {groupedQueueCards.filter((g) => g.allVerified).length} / {groupedQueueCards.length} ingredients verified
+                {targetBatch.jobNumber ? ` · Ordered by ${targetBatch.jobNumber}` : ''}
               </p>
             </div>
             {(targetBatch.overdosageRecalculated || targetBatch.linearResizeApplied) && (
@@ -2912,11 +3192,13 @@ export function WeighingTerminal({
           </div>
 
           <ul className="p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[460px] overflow-y-auto">
-            {queueRows.map((row, idx) => {
+            {groupedQueueCards.map((card, idx) => {
+              const row = card.primaryRow;
               const rowKey = getRowKey(row);
-              const isSelected = currentRowKey === rowKey;
+              const isSelected = card.rows.some((r) => getRowKey(r) === currentRowKey);
+              const targetForScale = card.allVerified ? card.totalAllocatedKg : row.allocatedKg;
               const matchedScale =
-                db.scales.find((s) => row.allocatedKg >= s.minKg && row.allocatedKg <= s.maxKg) ??
+                db.scales.find((s) => targetForScale >= s.minKg && targetForScale <= s.maxKg) ??
                 db.scales[db.scales.length - 1];
               const scaleBadgeLabel =
                 matchedScale?.category === 'Micro Balance'
@@ -2930,16 +3212,35 @@ export function WeighingTerminal({
                   : matchedScale?.category === 'Floor Scale'
                   ? 'bg-[#0F766E] text-white'
                   : 'bg-[#6D28D9] text-white';
-              const weighedVal = row.verified
-                ? row.actualWeighedKg ?? row.allocatedKg
+              const weighedVal = card.allVerified
+                ? card.verifiedWeighedKg
                 : isSelected
-                ? netScaleKg
+                ? Math.round((card.verifiedWeighedKg + netScaleKg) * 1000) / 1000
+                : card.verifiedWeighedKg;
+              const remainingVal = Math.max(
+                0,
+                Math.round((card.totalAllocatedKg - weighedVal) * 1000) / 1000
+              );
+
+              const rowMat = db.materials.find((m) => m.id === row.materialId);
+              const rowAlloc = targetBatch.allocations.find((a) => a.materialId === row.materialId);
+              const rowConfirmedPacks = rowAlloc
+                ? rowAlloc.lotsUsed.filter((l) => l.verified && l.scaleId === 'FULL-PACK').length
                 : 0;
-              const remainingVal = Math.max(0, row.allocatedKg - weighedVal);
+              const rowPackBreakdown = !card.allVerified
+                ? computePackBreakdown(row.allocatedKg, rowMat?.bagWeightKg, rowMat?.packingUnit)
+                : null;
+              const rowTotalPacks = rowConfirmedPacks + (rowPackBreakdown?.fullPacks ?? 0);
+              const lotSummary =
+                card.distinctLots.length > 1
+                  ? `${card.distinctLots[0]} (+${card.distinctLots.length - 1} lot${card.distinctLots.length - 1 === 1 ? '' : 's'})`
+                  : row.lotCode;
+              const packUnitLabel =
+                rowPackBreakdown?.unitLabel ?? rowMat?.packingUnit ?? 'Bag';
 
               return (
                 <li
-                  key={rowKey}
+                  key={card.groupKey}
                   className={`border rounded overflow-hidden flex flex-col justify-between transition-colors ${
                     isSelected
                       ? 'border-2 border-[#0047B3] bg-blue-50/70 shadow-sm'
@@ -2947,10 +3248,17 @@ export function WeighingTerminal({
                   }`}
                 >
                   {/* Scale-Category Color-Coded Strip (Reference 2) */}
-                  <div className={`px-3 py-1 text-[11px] font-semibold flex items-center justify-between ${headerBg}`}>
-                    <span>{scaleBadgeLabel}</span>
-                    <span className="font-mono">
-                      #{idx + 1} · {row.sku}
+                  <div className={`px-3 py-1 text-[11px] font-semibold flex items-center justify-between gap-2 ${headerBg}`}>
+                    <span className="truncate">
+                      {scaleBadgeLabel}
+                      {!card.allVerified && rowPackBreakdown?.hasFullPacks
+                        ? ` · ${rowPackBreakdown.fullPacks}×${formatWeight(rowPackBreakdown.packSizeKg, weightUnit, 0)}`
+                        : rowConfirmedPacks > 0 && !card.allVerified
+                        ? ` · ${rowConfirmedPacks} ${packUnitLabel} done`
+                        : ''}
+                    </span>
+                    <span className="font-mono shrink-0">
+                      #{row.joSeq ?? idx + 1} · {row.sku}
                     </span>
                   </div>
 
@@ -2964,40 +3272,70 @@ export function WeighingTerminal({
                         {row.materialName}
                       </div>
                       <div className="font-mono text-[11px] text-slate-600 mt-0.5">
-                        {row.lotCode}
+                        {lotSummary}
                         {weighMode === 'horizontal' ? ` · ${row.batchNumber}` : ''}
                         {isSelected ? ' · ACTIVE' : ''}
                       </div>
+                      {!card.allVerified && rowPackBreakdown?.hasFullPacks ? (
+                        <div className="font-mono text-[11px] font-semibold text-[#0047B3] mt-1">
+                          {rowConfirmedPacks > 0 ? `${rowConfirmedPacks}/${rowTotalPacks} done · ` : ''}
+                          {rowPackBreakdown.fullPacks} × {formatWeight(rowPackBreakdown.packSizeKg, weightUnit, 1)} {rowPackBreakdown.unitLabel}
+                          {rowPackBreakdown.remainderKg > 0 ? ` + ${formatWeight(rowPackBreakdown.remainderKg, weightUnit, 2)} bal` : ''}
+                        </div>
+                      ) : !card.allVerified && rowConfirmedPacks > 0 ? (
+                        <div className="font-mono text-[11px] font-semibold text-emerald-700 mt-1">
+                          {rowConfirmedPacks}/{rowConfirmedPacks} {packUnitLabel} done · Weigh {formatWeight(row.allocatedKg, weightUnit, 2)} bal
+                        </div>
+                      ) : null}
                     </div>
                   </button>
 
                   {/* Bottom Weight & Remaining Footer Strip */}
                   <div
                     className={`px-3 py-2 text-[11px] font-mono tabular-nums flex items-center justify-between gap-2 border-t ${
-                      row.verified
+                      card.allVerified
                         ? 'bg-emerald-600 border-emerald-700 text-white'
                         : isSelected
                         ? 'bg-[#0047B3]/10 border-[#0047B3]/25 text-slate-900'
                         : 'bg-slate-100 border-slate-200 text-slate-700'
                     }`}
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div>
                         Weight: {formatWeightNumber(weighedVal, weightUnit, 3)} /{' '}
-                        {formatWeight(row.allocatedKg, weightUnit, 3)}
+                        {formatWeight(card.totalAllocatedKg, weightUnit, 3)}
                       </div>
-                      <div className={row.verified ? 'text-emerald-100' : 'text-slate-600'}>
+                      <div className={card.allVerified ? 'text-emerald-100' : 'text-slate-600'}>
                         Remaining: {formatWeight(remainingVal, weightUnit, 3)}
                       </div>
                     </div>
-                    {row.verified ? (
+                    {card.allVerified ? (
                       <button
                         type="button"
-                        onClick={() => handlePrintWeighLabel(row)}
+                        onClick={() =>
+                          handlePrintWeighLabel({
+                            ...row,
+                            allocatedKg: card.totalAllocatedKg,
+                            actualWeighedKg: card.verifiedWeighedKg,
+                            verified: true
+                          })
+                        }
                         className="touch-key inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] text-[11px] font-semibold bg-white border border-emerald-800 rounded text-emerald-800 hover:bg-emerald-50 whitespace-nowrap shrink-0"
                       >
                         <Printer className="w-3 h-3" />
                         <span>Label</span>
+                      </button>
+                    ) : canOperateScale && rowPackBreakdown?.hasFullPacks ? (
+                      <button
+                        type="button"
+                        disabled={saving || targetBatch.paused}
+                        onClick={() => void handleConfirmFullPack(row)}
+                        className="touch-key inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] text-[11px] font-semibold bg-[#0047B3] hover:bg-[#003380] border border-[#003380] rounded text-white disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        <PackageCheck className="w-3.5 h-3.5" />
+                        <span>
+                          +1 {rowPackBreakdown.unitLabel} ({rowConfirmedPacks + 1}/{rowTotalPacks})
+                        </span>
                       </button>
                     ) : (
                       <span className="font-semibold text-[10px]">

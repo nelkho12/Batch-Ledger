@@ -189,6 +189,12 @@ export const api = {
       body: JSON.stringify(data)
     }),
 
+  unlockUser: (userId: string) =>
+    requestJson<{ ok: boolean; userId: string; clearedCount: number }>(
+      `/api/users/${userId}/unlock`,
+      { method: 'POST' }
+    ),
+
   getState: () => requestJson<ManufacturingDatabase>('/api/state'),
 
   getLotsPage: (params?: {
@@ -514,6 +520,7 @@ export const api = {
       operator?: string;
       scaleId?: string;
       preWeighed?: boolean;
+      fullPack?: boolean;
       entryMethod?: 'scale' | 'manual';
       keypadGrantToken?: string;
       operatorNotes?: string;
@@ -545,8 +552,10 @@ export const api = {
       nextLotId?: string;
       operator?: string;
       scaleId?: string;
+      fullPack?: boolean;
       entryMethod?: 'scale' | 'manual';
       keypadGrantToken?: string;
+      operatorNotes?: string;
     }
   ) =>
     requestJson<BatchRun>(`/api/batches/${batchId}/partial-weigh`, {

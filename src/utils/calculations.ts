@@ -243,3 +243,48 @@ export function formatPackCount(
   const plural = rounded === 1 ? container : `${container}s`;
   return `${rounded} ${plural}`;
 }
+
+export interface PackBreakdown {
+  packSizeKg: number;
+  unitLabel: string;
+  fullPacks: number;
+  fullTotalKg: number;
+  remainderKg: number;
+  hasFullPacks: boolean;
+  isExactMultiple: boolean;
+}
+
+export function computePackBreakdown(
+  targetKg: number,
+  bagWeightKg: number | undefined,
+  packingUnit: string | undefined
+): PackBreakdown | null {
+  if (
+    !Number.isFinite(targetKg) ||
+    targetKg <= 0 ||
+    !bagWeightKg ||
+    !Number.isFinite(bagWeightKg) ||
+    bagWeightKg <= 0 ||
+    packingUnit === 'Bulk'
+  ) {
+    return null;
+  }
+
+  const packSizeKg = Math.round(bagWeightKg * 1000) / 1000;
+  const unitLabel = packingUnit?.trim() || 'Bag';
+  const fullPacks = Math.floor((targetKg + 0.001) / packSizeKg);
+  const fullTotalKg = Math.round(fullPacks * packSizeKg * 1000) / 1000;
+  const rawRem = Math.round((targetKg - fullTotalKg) * 1000) / 1000;
+  const remainderKg = rawRem < 0.005 ? 0 : rawRem;
+
+  return {
+    packSizeKg,
+    unitLabel,
+    fullPacks,
+    fullTotalKg,
+    remainderKg,
+    hasFullPacks: fullPacks > 0,
+    isExactMultiple: fullPacks > 0 && remainderKg === 0
+  };
+}
+

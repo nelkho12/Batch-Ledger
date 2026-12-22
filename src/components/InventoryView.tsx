@@ -1566,8 +1566,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     <input
                       type="number"
                       disabled={skuPackingUnit === 'Bulk'}
-                      step={weightUnit === 'g' ? '100' : '0.5'}
-                      min="0.1"
+                      step="any"
+                      min="0.001"
                       value={skuPackingUnit === 'Bulk' ? '' : skuPackSize}
                       onChange={(e) => setSkuPackSize(e.target.value)}
                       placeholder={skuPackingUnit === 'Bulk' ? 'Bulk / Silo' : weightUnit === 'g' ? '25000' : '25 or 50'}
@@ -1848,8 +1848,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     <input
                       type="number"
                       disabled={editMatPackingUnit === 'Bulk'}
-                      step={weightUnit === 'g' ? '100' : '0.5'}
-                      min="0.1"
+                      step="any"
+                      min="0.001"
                       value={editMatPackingUnit === 'Bulk' ? '' : editMatPackSize}
                       onChange={(e) => setEditMatPackSize(e.target.value)}
                       placeholder={editMatPackingUnit === 'Bulk' ? 'Bulk / Silo' : weightUnit === 'g' ? '25000' : '25 or 50'}
@@ -2099,10 +2099,11 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     </div>
                   )}
                   {parsedCsvPreview.records.length > 0 && (
-                    <div className="border border-slate-200 rounded overflow-x-auto">
+                    <div className="border border-slate-200 rounded max-h-72 overflow-auto">
                       <table className="w-full text-left border-collapse text-xs">
-                        <thead>
+                        <thead className="sticky top-0 z-10 bg-slate-50">
                           <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                            <th className="py-1.5 px-2.5 text-right w-10">#</th>
                             {csvKind === 'lots' ? (
                               <>
                                 <th className="py-1.5 px-2.5">Lot Code</th>
@@ -2125,8 +2126,11 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200 font-mono">
-                          {parsedCsvPreview.records.slice(0, 5).map((rec, idx) => (
+                          {parsedCsvPreview.records.map((rec, idx) => (
                             <tr key={idx}>
+                              <td className="py-1.5 px-2.5 text-right text-slate-400 tabular-nums">
+                                {idx + 1}
+                              </td>
                               {csvKind === 'lots' ? (
                                 <>
                                   <td className="py-1.5 px-2.5 font-semibold">{String(rec.lotCode)}</td>

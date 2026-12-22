@@ -1173,7 +1173,7 @@ export function BatchingView({
                 batch={selectedBatch}
                 activeUser={activeUser}
                 interfaceMode={interfaceMode}
-                touchSettings={isTouchscreen ? touchSettings : undefined}
+                touchSettings={touchSettings}
                 onSelectBatch={(id) => setSelectedBatchId(id)}
                 onRequestSwitchUser={onRequestSwitchUser}
                 onRefresh={onRefresh}

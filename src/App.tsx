@@ -993,6 +993,7 @@ export default function App() {
                   db={db}
                   activeUser={activeUser}
                   interfaceMode="pc"
+                  touchSettings={activeTouchSettings}
                   onRequestSwitchUser={(badge) => void handleLockTerminal(badge)}
                   initialSelectedBatchId={selectedBatchId}
                   onClearInitialBatch={() => setSelectedBatchId(null)}

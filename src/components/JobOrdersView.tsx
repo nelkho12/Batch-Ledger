@@ -10,9 +10,11 @@ import type {
   WorkstationUser
 } from '../types';
 import {
+  computePackBreakdown,
   displayToKg,
   downloadCsv,
   formatKg,
+  formatPackingSize,
   formatWeight,
   formatWeightNumber,
   getMaterialStockSummary,
@@ -271,11 +273,39 @@ export function JobOrdersView({
         sku: mat?.sku ?? '',
         targetKg,
         availableKg: stock.unreservedReleasedKg,
+        packBreakdown: computePackBreakdown(targetKg, mat?.bagWeightKg, mat?.packingUnit),
         picked,
         shortfallKg: Math.max(0, rem)
       };
     });
   }, [db.recipes, db.materials, db.lots, selectedJo, spawnSizeKg, weightUnit]);
+
+  const joPackPlan = useMemo(() => {
+    if (!selectedJo) return [];
+    const recipe = db.recipes.find((r) => r.id === selectedJo.recipeId);
+    if (!recipe) return [];
+    return recipe.ingredients.map((ing) => {
+      const mat = db.materials.find((m) => m.id === ing.materialId);
+      const targetKg = Math.round(((selectedJo.targetTotalQtyKg * ing.percentage) / 100) * 1000) / 1000;
+      const packBreakdown = computePackBreakdown(targetKg, mat?.bagWeightKg, mat?.packingUnit);
+      const packSizeLabel = formatPackingSize(mat?.bagWeightKg, mat?.packingUnit, weightUnit);
+      const weighTargetKg = packBreakdown ? packBreakdown.remainderKg : targetKg;
+      const suggestedScale =
+        weighTargetKg > 0
+          ? db.scales.find((s) => weighTargetKg >= s.minKg && weighTargetKg <= s.maxKg) ??
+            db.scales[db.scales.length - 1]
+          : undefined;
+      return {
+        materialId: ing.materialId,
+        sku: mat?.sku ?? '',
+        materialName: mat?.name ?? ing.materialId,
+        targetKg,
+        packSizeLabel,
+        packBreakdown,
+        suggestedScaleName: suggestedScale?.name
+      };
+    });
+  }, [db.recipes, db.materials, db.scales, selectedJo, weightUnit]);
 
   const spawnHasShortfall = spawnPreview.some((p) => p.shortfallKg > 0.01);
 
@@ -791,6 +821,75 @@ export function JobOrdersView({
               </div>
             </div>
 
+            {/* Auto-Detected Ingredient Packing Breakdown */}
+            {joPackPlan.length > 0 && (
+              <div className="p-6 space-y-3 border-b border-slate-200">
+                <div>
+                  <h2 className="text-sm font-display font-semibold text-slate-900">
+                    Ingredient Pack-Size Plan
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Auto-detected full packs plus scale-weighed balance based on each raw material&apos;s registered packing size
+                  </p>
+                </div>
+                <div className="overflow-x-auto border border-slate-300">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-2.5 px-4">Ingredient</th>
+                        <th className="py-2.5 px-4">Pack Size</th>
+                        <th className="py-2.5 px-4 text-right">Total Required</th>
+                        <th className="py-2.5 px-4">Auto-Detected Split</th>
+                        <th className="py-2.5 px-4">Scale Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {joPackPlan.map((item) => {
+                        const pb = item.packBreakdown;
+                        return (
+                          <tr key={item.materialId} className="hover:bg-blue-50/40">
+                            <td className="py-2.5 px-4">
+                              <div className="font-medium text-slate-900">{item.materialName}</div>
+                              <div className="font-mono text-[11px] text-slate-500">{item.sku}</div>
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-700">
+                              {item.packSizeLabel ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                              {formatWeight(item.targetKg, weightUnit, 2)}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-800">
+                              {pb?.hasFullPacks ? (
+                                <span className="inline-flex flex-wrap items-center gap-1.5">
+                                  <span className="px-2 py-0.5 rounded bg-blue-50 border border-[#0047B3]/30 text-[#0047B3] font-semibold">
+                                    {pb.fullPacks} × {formatWeight(pb.packSizeKg, weightUnit, 2)} {pb.unitLabel}
+                                  </span>
+                                  {pb.remainderKg > 0 && (
+                                    <span className="text-slate-700">
+                                      + {formatWeight(pb.remainderKg, weightUnit, 2)} balance
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">Weigh full qty on scale</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-600">
+                              {pb?.isExactMultiple
+                                ? 'No balance weigh needed'
+                                : item.suggestedScaleName
+                                ? `${formatWeight(pb ? pb.remainderKg : item.targetKg, weightUnit, 2)} · ${item.suggestedScaleName}`
+                                : formatWeight(pb ? pb.remainderKg : item.targetKg, weightUnit, 2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* Linked Batch Runs */}
             <div className="p-6 space-y-3">
               <div className="flex items-center justify-between gap-4">
@@ -1273,6 +1372,7 @@ export function JobOrdersView({
                     <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
                       <th className="py-2 px-3">Ingredient</th>
                       <th className="py-2 px-3 text-right">Required</th>
+                      <th className="py-2 px-3">Pack Split</th>
                       <th className="py-2 px-3">FEFO Lot(s)</th>
                       <th className="py-2 px-3 text-right">Stock</th>
                     </tr>
@@ -1283,6 +1383,15 @@ export function JobOrdersView({
                         <td className="py-2 px-3 font-medium text-slate-900">{row.materialName}</td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
                           {formatWeight(row.targetKg, weightUnit, 3)}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-slate-700">
+                          {row.packBreakdown?.hasFullPacks
+                            ? `${row.packBreakdown.fullPacks} × ${formatWeight(row.packBreakdown.packSizeKg, weightUnit, 1)} ${row.packBreakdown.unitLabel}${
+                                row.packBreakdown.remainderKg > 0
+                                  ? ` + ${formatWeight(row.packBreakdown.remainderKg, weightUnit, 2)}`
+                                  : ''
+                              }`
+                            : 'Scale weigh'}
                         </td>
                         <td className="py-2 px-3 font-mono text-slate-700">
                           {row.picked.length > 0

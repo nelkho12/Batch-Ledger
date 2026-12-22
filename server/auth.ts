@@ -59,13 +59,14 @@ export function checkAuthRateLimit(
   ip: string
 ): { allowed: true } | { allowed: false; retryAfterSec: number; error: string } {
   const now = Date.now();
-  const uTracker = getTracker(userFailures, `${scope}:${userKey}`);
+  const pairKey = `${scope}:${userKey}|${ip}`;
+  const uTracker = getTracker(userFailures, pairKey);
   if (uTracker.lockedUntil > now) {
     const retryAfterSec = Math.max(1, Math.ceil((uTracker.lockedUntil - now) / 1000));
     return {
       allowed: false,
       retryAfterSec,
-      error: `Too many failed attempts for this account. Try again in ${Math.ceil(retryAfterSec / 60)} min.`
+      error: `Too many failed attempts for this account from this workstation. Try again in ${Math.ceil(retryAfterSec / 60)} min.`
     };
   }
   const iTracker = getTracker(ipFailures, `${scope}:${ip}`);
@@ -86,7 +87,8 @@ export function recordAuthFailure(
   ip: string
 ): { locked: boolean; attempts: number; retryAfterSec: number } {
   const now = Date.now();
-  const uTracker = getTracker(userFailures, `${scope}:${userKey}`);
+  const pairKey = `${scope}:${userKey}|${ip}`;
+  const uTracker = getTracker(userFailures, pairKey);
   uTracker.failures.push(now);
   let locked = false;
   let retryAfterSec = 0;
@@ -113,8 +115,43 @@ export function recordAuthFailure(
   return { locked, attempts: uTracker.failures.length, retryAfterSec };
 }
 
-export function clearAuthFailures(scope: 'login' | 'pin', userKey: string): void {
-  userFailures.delete(`${scope}:${userKey}`);
+export function clearAuthFailures(scope: 'login' | 'pin', userKey: string, ip?: string): void {
+  if (ip !== undefined) {
+    userFailures.delete(`${scope}:${userKey}|${ip}`);
+    return;
+  }
+  const prefix = `${scope}:${userKey}|`;
+  for (const key of userFailures.keys()) {
+    if (key.startsWith(prefix)) {
+      userFailures.delete(key);
+    }
+  }
+}
+
+export function clearUserLockouts(userKey?: string, badgeOrEmail?: string): number {
+  let cleared = 0;
+  const targets = [userKey, badgeOrEmail?.trim().toLowerCase()].filter(
+    (t): t is string => Boolean(t)
+  );
+  if (targets.length === 0) {
+    cleared = userFailures.size + ipFailures.size;
+    userFailures.clear();
+    ipFailures.clear();
+    return cleared;
+  }
+  for (const key of Array.from(userFailures.keys())) {
+    const [, rest = ''] = key.split(':');
+    const [storedUserKey = '', storedIp = ''] = rest.split('|');
+    if (targets.includes(storedUserKey) || targets.includes(storedUserKey.toLowerCase())) {
+      userFailures.delete(key);
+      cleared += 1;
+      if (storedIp) {
+        ipFailures.delete(`login:${storedIp}`);
+        ipFailures.delete(`pin:${storedIp}`);
+      }
+    }
+  }
+  return cleared;
 }
 
 export interface SessionPayload {
