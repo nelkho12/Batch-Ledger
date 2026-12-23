@@ -1186,7 +1186,7 @@ export function ScalesView({ db, activeUser, onRefresh }: ScalesViewProps) {
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '0.1' : '0.0001'}
+                    step="any"
                     min="0.0001"
                     value={devReadabilityKg}
                     onChange={(e) => setDevReadabilityKg(e.target.value)}

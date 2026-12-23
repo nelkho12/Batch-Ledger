@@ -1277,7 +1277,7 @@ export function BatchingView({
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '100' : '0.5'}
+                    step="any"
                     min="1"
                     value={newBatchSizeInput}
                     onChange={(e) => setNewBatchSizeInput(e.target.value)}

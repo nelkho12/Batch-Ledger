@@ -1686,7 +1686,7 @@ export function WeighingTerminal({
               </label>
               <input
                 type="number"
-                step={weightUnit === 'g' ? '100' : '0.5'}
+                step="any"
                 min="1"
                 value={resizeTargetInput}
                 onChange={(e) => setResizeTargetInput(e.target.value)}
@@ -2594,7 +2594,7 @@ export function WeighingTerminal({
                           <input
                             type="number"
                             min="0.001"
-                            step={weightUnit === 'g' ? '1' : '0.1'}
+                            step="any"
                             value={targetWeightInput}
                             onChange={(e) => setTargetWeightInput(e.target.value)}
                             className="touch-key w-28 px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded text-slate-900"

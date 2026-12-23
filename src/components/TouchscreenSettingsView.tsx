@@ -269,7 +269,7 @@ export function TouchscreenSettingsView({
                       type="number"
                       min={480}
                       max={3840}
-                      step={10}
+                      step={1}
                       value={draft.customWidthPx}
                       onChange={(e) =>
                         setDraft((prev) => ({
@@ -288,7 +288,7 @@ export function TouchscreenSettingsView({
                       type="number"
                       min={480}
                       max={3840}
-                      step={10}
+                      step={1}
                       value={draft.customHeightPx}
                       onChange={(e) =>
                         setDraft((prev) => ({

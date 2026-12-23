@@ -1189,7 +1189,7 @@ export function RecipesView({
                     <input
                       type="number"
                       min={weightUnit === 'g' ? 10 : 0.1}
-                      step={weightUnit === 'g' ? 500 : 5}
+                      step="any"
                       value={Number(kgToDisplay(targetScaleKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2))}
                       onChange={(e) =>
                         setTargetScaleKg(
@@ -2049,7 +2049,7 @@ export function RecipesView({
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '100' : '0.1'}
+                    step="any"
                     min="1"
                     value={formBatchSize}
                     onChange={(e) => setFormBatchSize(e.target.value)}

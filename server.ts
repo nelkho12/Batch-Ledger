@@ -3424,6 +3424,12 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), asyncHandler(as
   }
 
   const isFullPack = Boolean(body.fullPack);
+  if (isFullPack && Math.abs(actualKg - lotEntry.allocatedKg) > 0.005) {
+    res.status(400).json({
+      error: `Full-pack confirmation on /weigh requires allocated quantity (${lotEntry.allocatedKg.toFixed(3)} kg) to match 1 pack (${actualKg.toFixed(3)} kg). Use /partial-weigh to split full packs.`
+    });
+    return;
+  }
   const isPreWeighed = Boolean(body.preWeighed) || isFullPack;
   const weighSource = await verifyWeighSource({
     req,
@@ -3452,7 +3458,7 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), asyncHandler(as
   const tolKg = roundKg(lotEntry.allocatedKg * (tolerancePct / 100));
   const varianceKg = roundKg(actualKg - lotEntry.allocatedKg);
   const isOutOfTolerance = Math.abs(varianceKg) > Math.max(tolKg, 0.001) + 0.0005;
-  const notesTrimmed = body.operatorNotes?.trim() || '';
+  const notesTrimmed = (body.operatorNotes?.trim() || '').slice(0, 300);
   if (isOutOfTolerance && notesTrimmed.length < 5) {
     res.status(400).json({
       error: `Weight ${actualKg.toFixed(3)} kg is outside tolerance (±${tolerancePct}% / ±${tolKg.toFixed(3)} kg around ${lotEntry.allocatedKg.toFixed(3)} kg). Enter a deviation reason (at least 5 characters) to record.`
@@ -3716,7 +3722,7 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
   }
   const confirmedPacksSoFar = alloc.lotsUsed.filter((l) => l.verified && l.scaleId === 'FULL-PACK').length;
   const packUnitLabel = matForPack?.packingUnit ?? 'Bag';
-  const noteTrimmed = body.operatorNotes?.trim();
+  const noteTrimmed = body.operatorNotes?.trim().slice(0, 300);
 
   lotEntry.allocatedKg = partialKg;
   lotEntry.actualWeighedKg = partialKg;

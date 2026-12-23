@@ -482,7 +482,7 @@ export function ScaleCalibrationModal({
                         <input
                           required
                           type="number"
-                          step={weightUnit === 'g' ? '0.1' : '0.001'}
+                          step="any"
                           min="0.0001"
                           value={row.referenceWeightDisplay}
                           onChange={(e) =>
@@ -496,7 +496,7 @@ export function ScaleCalibrationModal({
                           <input
                             required
                             type="number"
-                            step={weightUnit === 'g' ? '0.1' : '0.001'}
+                            step="any"
                             min="0.0001"
                             value={row.measuredWeightDisplay}
                             onChange={(e) =>

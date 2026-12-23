@@ -1145,7 +1145,7 @@ export function JobOrdersView({
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '100' : '1'}
+                    step="any"
                     min="1"
                     value={joTargetQty}
                     onChange={(e) => setJoTargetQty(e.target.value)}
@@ -1159,7 +1159,7 @@ export function JobOrdersView({
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '100' : '1'}
+                    step="any"
                     min="1"
                     value={joBatchLimit}
                     onChange={(e) => setJoBatchLimit(e.target.value)}
@@ -1314,7 +1314,7 @@ export function JobOrdersView({
                   <input
                     required
                     type="number"
-                    step={weightUnit === 'g' ? '100' : '0.5'}
+                    step="any"
                     min="1"
                     value={spawnSizeKg}
                     onChange={(e) => setSpawnSizeKg(e.target.value)}

@@ -1192,7 +1192,7 @@ export function ScaleWeightIndicator({
                   <input
                     type="number"
                     min="0.001"
-                    step={weightUnit === 'g' ? '10' : '0.1'}
+                    step="any"
                     value={targetWeightInput}
                     onChange={(e) => setTargetWeightInput(e.target.value)}
                     className="touch-key w-24 px-2.5 py-1.5 font-mono bg-white border border-slate-300 rounded text-slate-900"
