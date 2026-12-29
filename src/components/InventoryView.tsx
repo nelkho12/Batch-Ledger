@@ -85,12 +85,11 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const canReceiveLot = hasPermission(activeUser, 'action:receiveLot');
   const canLotQa = hasPermission(activeUser, 'action:lotQa');
   const canImportMaterials = canCreateSku || hasPermission(activeUser, 'action:erpImport');
-  const canImportLots = canReceiveLot || hasPermission(activeUser, 'action:erpImport');
-  const canImportCsv = canImportMaterials || canImportLots;
+  const canImportCsv = canImportMaterials;
   const canEditMaterialSpecs =
     canCreateSku || hasPermission(activeUser, 'action:recipeEdit') || canLotQa;
 
-  const [subTab, setSubTab] = useState<'lots' | 'materials' | 'ledger'>('lots');
+  const [subTab, setSubTab] = useState<'lots' | 'materials' | 'ledger'>('materials');
   const [statusFilter, setStatusFilter] = useState<'All' | QaStatus>('All');
   const [search, setSearch] = useState('');
 
@@ -163,9 +162,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   const [editMatError, setEditMatError] = useState<string | null>(null);
 
   const [showCsvModal, setShowCsvModal] = useState(false);
-  const [csvKind, setCsvKind] = useState<'lots' | 'materials'>(
-    canImportLots ? 'lots' : 'materials'
-  );
+  const [csvKind, setCsvKind] = useState<'lots' | 'materials'>('materials');
   const [csvFileName, setCsvFileName] = useState('');
   const [csvText, setCsvText] = useState('');
   const [csvDateFormat, setCsvDateFormat] = useState<CsvDateFormat>('DMY');
@@ -482,13 +479,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   }, [csvText, csvKind, weightUnit, csvDateFormat]);
 
   const openCsvImportModal = () => {
-    const defaultKind: 'lots' | 'materials' =
-      subTab === 'materials' && canImportMaterials
-        ? 'materials'
-        : canImportLots
-        ? 'lots'
-        : 'materials';
-    setCsvKind(defaultKind);
+    setCsvKind('materials');
     setCsvFileName('');
     setCsvText('');
     setCsvError(null);
@@ -605,139 +596,49 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
   };
 
   const exportInventoryCsv = () => {
-    const dec = weightUnit === 'g' ? 1 : 3;
-    if (subTab === 'materials') {
-      downloadCsv(
-        `batchledger-materials-${new Date().toISOString().slice(0, 10)}.csv`,
-        [
-          'Material Code',
-          'Material Name',
-          'Category',
-          'Packing Unit',
-          `Packing Size (${weightUnit})`,
-          'Pre-Weighed Pack',
-          'Storage Requirement',
-          'Default Tolerance (%)',
-          'Active Content (%)',
-          `Reorder Point (${weightUnit})`,
-          'Allergens',
-          'GHS Hazard'
-        ],
-        filteredMaterials.map((m) => [
-          m.sku,
-          m.name,
-          m.category,
-          m.packingUnit ?? '',
-          m.bagWeightKg && m.bagWeightKg > 0
-            ? kgToDisplay(m.bagWeightKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2)
-            : '',
-          m.preWeighedBag ? 'Yes' : 'No',
-          m.storageRequirement,
-          (m.defaultTolerancePct ?? 0.5).toFixed(2),
-          String(m.activeContentPct ?? 100),
-          kgToDisplay(m.reorderPointKg, weightUnit).toFixed(dec),
-          m.allergens.join('; '),
-          (m.ghsHazards ?? ['None']).join('; ')
-        ])
-      );
-      return;
-    }
     downloadCsv(
-      `batchledger-lots-${new Date().toISOString().slice(0, 10)}.csv`,
+      `batchledger-materials-${new Date().toISOString().slice(0, 10)}.csv`,
       [
-        'Lot Code',
         'Material Code',
         'Material Name',
-        'COA Reference',
-        'QA Status',
-        `Available (${weightUnit})`,
-        `Reserved (${weightUnit})`,
-        `Unreserved (${weightUnit})`,
-        'Expiry Date',
-        'Storage Zone'
+        'Category',
+        'Packing Unit',
+        `Packing Size (${weightUnit})`,
+        'Pre-Weighed Pack',
+        'Storage Requirement',
+        'Default Tolerance (%)',
+        'Active Content (%)',
+        'Allergens',
+        'GHS Hazard'
       ],
-      filteredLots.map((l) => {
-        const mat = db.materials.find((m) => m.id === l.materialId);
-        return [
-          l.lotCode,
-          mat?.sku ?? '',
-          mat?.name ?? '',
-          l.coaNumber,
-          l.qaStatus,
-          kgToDisplay(l.qtyAvailableKg, weightUnit).toFixed(dec),
-          kgToDisplay(l.qtyReservedKg, weightUnit).toFixed(dec),
-          kgToDisplay(Math.max(0, l.qtyAvailableKg - l.qtyReservedKg), weightUnit).toFixed(dec),
-          l.expiryDate,
-          l.storageZone
-        ];
-      })
+      filteredMaterials.map((m) => [
+        m.sku,
+        m.name,
+        m.category,
+        m.packingUnit ?? '',
+        m.bagWeightKg && m.bagWeightKg > 0
+          ? kgToDisplay(m.bagWeightKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2)
+          : '',
+        m.preWeighedBag ? 'Yes' : 'No',
+        m.storageRequirement,
+        (m.defaultTolerancePct ?? 0.5).toFixed(2),
+        String(m.activeContentPct ?? 100),
+        m.allergens.join('; '),
+        (m.ghsHazards ?? ['None']).join('; ')
+      ])
     );
+    return;
   };
+
 
   return (
     <div className="space-y-6">
       {/* Touch Toolbar */}
       <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-3 border border-slate-300 bg-white p-4">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit max-w-full overflow-x-auto shrink-0">
-            {(
-              [
-                ['lots', 'Active Lots (FEFO)'],
-                ['materials', 'Raw Materials'],
-                ['ledger', 'Mass-Balance Ledger']
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSubTab(key)}
-                className={`touch-key inline-flex items-center justify-center px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
-                  subTab === key ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="text-sm font-display font-semibold text-slate-900">
+            Raw Materials ({filteredMaterials.length})
           </div>
-
-          {subTab === 'lots' && (
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit shrink-0">
-              {(['All', 'Released', 'Quarantine', 'Hold'] as const).map((st) => {
-                const count =
-                  st === 'All' ? allLots.length : allLots.filter((l) => l.qaStatus === st).length;
-                return (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatusFilter(st)}
-                    className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
-                      statusFilter === st ? 'bg-[#0047B3] text-white' : 'text-slate-700 hover:bg-slate-200/70'
-                    }`}
-                  >
-                    {st} ({count})
-                  </button>
-                );
-              })}
-            </div>
-          )}
-          {subTab === 'ledger' && (
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded w-fit shrink-0">
-              {(['All', 'Receive', 'Batch Consume', 'QA Adjustment', 'Scrap / Waste'] as const).map((tp) => (
-                <button
-                  key={tp}
-                  type="button"
-                  onClick={() => void handleMovementFilterChange(tp)}
-                  className={`touch-key inline-flex items-center justify-center px-3 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 ${
-                    movementTypeFilter === tp
-                      ? 'bg-[#0047B3] text-white'
-                      : 'text-slate-700 hover:bg-slate-200/70'
-                  }`}
-                >
-                  {tp}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -795,16 +696,6 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               <span>New Material</span>
             </button>
           )}
-          {canReceiveLot && (
-            <button
-              type="button"
-              onClick={() => openReceiveModal()}
-              className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Receive Lot</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -824,9 +715,6 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 <th className="py-3 px-4">Raw Material</th>
                 <th className="py-3 px-4">Storage Zone</th>
                 <th className="py-3 px-4">Expiry (FEFO)</th>
-                <th className="py-3 px-4 text-right">On Hand</th>
-                <th className="py-3 px-4 text-right">Reserved</th>
-                <th className="py-3 px-4 text-right">Free Stock</th>
                 <th className="py-3 px-4">QA Status</th>
                 <th className="py-3 px-4 text-right">Action</th>
               </tr>
@@ -834,7 +722,6 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
             <tbody className="divide-y divide-slate-200 text-sm">
               {filteredLots.map((lot) => {
                 const mat = db.materials.find((m) => m.id === lot.materialId);
-                const freeKg = Math.max(0, lot.qtyAvailableKg - lot.qtyReservedKg);
                 const dLeft = daysUntil(lot.expiryDate);
                 return (
                   <tr key={lot.id} className="hover:bg-blue-50/40">
@@ -869,15 +756,6 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                         {dLeft}d remaining
                       </div>
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
-                      {formatKg(lot.qtyAvailableKg, 2, weightUnit)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-500">
-                      {formatKg(lot.qtyReservedKg, 2, weightUnit)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0047B3]">
-                      {formatKg(freeKg, 2, weightUnit)}
-                    </td>
                     <td className="py-3 px-4">
                       <StatusLabel status={lot.qaStatus} />
                     </td>
@@ -900,7 +778,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               })}
               {filteredLots.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600 space-y-2">
+                  <td colSpan={6} className="py-10 text-center text-sm text-slate-600 space-y-2">
                     <div>No inventory lots match your current filter.</div>
                     {(statusFilter !== 'All' || search.trim() !== '') && (
                       <button
@@ -945,29 +823,20 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                 <th className="py-3 px-4">Category &amp; Storage</th>
                 <th className="py-3 px-4">Allergens &amp; GHS</th>
                 <th className="py-3 px-4 text-right">Default Tol</th>
-                <th className="py-3 px-4 text-right">Reorder Point</th>
-                <th className="py-3 px-4 text-right">Unreserved Released</th>
-                <th className="py-3 px-4 text-right">Quarantine</th>
                 <th className="py-3 px-4 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-sm">
               {filteredMaterials.map((mat) => {
                 const stock = getMaterialStockSummary(mat.id, db.lots);
-                const belowReorder = stock.unreservedReleasedKg < mat.reorderPointKg;
                 const matTol = mat.defaultTolerancePct ?? 0.5;
                 const packLabel = formatPackingSize(mat.bagWeightKg, mat.packingUnit, weightUnit);
-                const packStockLabel = formatPackCount(
-                  stock.unreservedReleasedKg,
-                  mat.bagWeightKg,
-                  mat.packingUnit
-                );
                 return (
                   <tr key={mat.id} className="hover:bg-blue-50/40">
                     <td className="py-3 px-4">
                       <div className="font-medium text-slate-900">{mat.name}</div>
                       <div className="font-mono text-xs text-slate-500 mt-0.5">
-                        {mat.sku} · {stock.lotCount} active lots
+                        {mat.sku}
                         {mat.activeContentPct !== undefined && mat.activeContentPct < 100 && (
                           <span className="text-[#0047B3] font-semibold"> · {mat.activeContentPct}% active</span>
                         )}
@@ -978,8 +847,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                         <div>
                           <div className="font-mono font-semibold text-slate-900">{packLabel}</div>
                           <div className="text-[11px] text-slate-500 mt-0.5">
-                            {packStockLabel ? `≈ ${packStockLabel}` : 'Standard pack'}
-                            {mat.preWeighedBag ? ' · Pre-weighed' : ''}
+                            Standard pack{mat.preWeighedBag ? ' · Pre-weighed' : ''}
                           </div>
                         </div>
                       ) : (
@@ -1011,22 +879,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                     <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0047B3] whitespace-nowrap">
                       ±{matTol.toFixed(2)}%
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600">
-                      {formatKg(mat.reorderPointKg, 0, weightUnit)}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
-                        belowReorder ? 'text-amber-700' : 'text-emerald-700'
-                      }`}
-                    >
-                      {formatKg(stock.unreservedReleasedKg, 2, weightUnit)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                      {formatKg(stock.quarantineKg, 2, weightUnit)}
-                    </td>
                     <td className="py-3 px-4 text-right">
                       <div className="inline-flex items-center justify-end gap-2">
-                        {canEditMaterialSpecs && (
+                        {canEditMaterialSpecs ? (
                           <button
                             type="button"
                             onClick={() => openEditMaterialModal(mat)}
@@ -1035,18 +890,9 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                             <Edit3 className="w-3.5 h-3.5" />
                             <span>Edit</span>
                           </button>
-                        )}
-                        {canReceiveLot ? (
-                          <button
-                            type="button"
-                            onClick={() => openReceiveModal(mat.id)}
-                            className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] bg-blue-50 border border-[#0047B3]/30 hover:bg-blue-100 rounded whitespace-nowrap"
-                          >
-                            + Receive Lot
-                          </button>
-                        ) : !canEditMaterialSpecs ? (
+                        ) : (
                           <span className="text-xs text-slate-500">Read-only</span>
-                        ) : null}
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1054,7 +900,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
               })}
               {filteredMaterials.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-sm text-slate-600 space-y-2">
+                  <td colSpan={6} className="py-10 text-center text-sm text-slate-600 space-y-2">
                     <div>No raw materials match your current filter.</div>
                     {search.trim() !== '' && (
                       <button
@@ -1948,7 +1794,7 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
                   Import Inventory via CSV
                 </h2>
                 <p className="text-xs text-blue-100 mt-0.5">
-                  Upload a .csv file or paste CSV rows to bulk register materials or receive lots
+                  Upload a .csv file or paste CSV rows to bulk register raw materials
                 </p>
               </div>
               <button
@@ -1962,41 +1808,8 @@ export function InventoryView({ db, activeUser, onRefresh }: InventoryViewProps)
 
             <form onSubmit={handleExecuteCsvImport} className="p-6 overflow-y-auto space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
-                  {canImportLots && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCsvKind('lots');
-                        setCsvError(null);
-                        setCsvSuccess(null);
-                      }}
-                      className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                        csvKind === 'lots'
-                          ? 'bg-[#0047B3] text-white'
-                          : 'text-slate-700 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      Inventory Lots (CSV)
-                    </button>
-                  )}
-                  {canImportMaterials && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCsvKind('materials');
-                        setCsvError(null);
-                        setCsvSuccess(null);
-                      }}
-                      className={`touch-key px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                        csvKind === 'materials'
-                          ? 'bg-[#0047B3] text-white'
-                          : 'text-slate-700 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      Raw Materials (CSV)
-                    </button>
-                  )}
+                <div className="text-xs font-semibold text-slate-700">
+                  Raw Materials (CSV)
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">

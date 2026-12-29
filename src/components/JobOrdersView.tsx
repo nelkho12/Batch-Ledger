@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Download, Eye, EyeOff, Lock, PauseCircle, Play, PlayCircle, Plus, Printer, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, CheckCircle2, ChevronDown, Download, Eye, EyeOff, Lock, PauseCircle, Play, PlayCircle, Plus, Printer, Search, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   JobOrder,
@@ -64,6 +64,10 @@ export function JobOrdersView({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const firstApprovedRecipe = db.recipes.find((r) => r.status === 'Approved') ?? db.recipes[0];
   const [joRecipeId, setJoRecipeId] = useState(firstApprovedRecipe?.id ?? '');
+  const [joRecipeQuery, setJoRecipeQuery] = useState('');
+  const [joRecipeMenuOpen, setJoRecipeMenuOpen] = useState(false);
+  const [joRecipeHighlightIdx, setJoRecipeHighlightIdx] = useState(0);
+  const joRecipePickerRef = useRef<HTMLDivElement | null>(null);
   const [joOrderRef, setJoOrderRef] = useState('');
   const [joPriority, setJoPriority] = useState<JobOrderPriority>('Standard');
   const [joTargetQty, setJoTargetQty] = useState(() => String(kgToDisplay(500, weightUnit)));
@@ -112,6 +116,38 @@ export function JobOrdersView({
     setJoHasMore(db.pagination?.jobOrders?.hasMore ?? false);
     setJoCursor(db.pagination?.jobOrders?.nextCursor ?? null);
   }, [db.pagination?.jobOrders?.hasMore, db.pagination?.jobOrders?.nextCursor]);
+
+  useEffect(() => {
+    if (!joRecipeMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (joRecipePickerRef.current && !joRecipePickerRef.current.contains(e.target as Node)) {
+        setJoRecipeMenuOpen(false);
+        setJoRecipeQuery('');
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [joRecipeMenuOpen]);
+
+  const selectedJoRecipe = useMemo(
+    () => db.recipes.find((r) => r.id === joRecipeId),
+    [db.recipes, joRecipeId]
+  );
+
+  const joRecipeFilteredList = useMemo(() => {
+    const trimmed = joRecipeQuery.trim().toLowerCase();
+    if (trimmed.length < 3) return db.recipes;
+    return db.recipes.filter(
+      (r) =>
+        r.code.toLowerCase().includes(trimmed) ||
+        r.name.toLowerCase().includes(trimmed) ||
+        r.revision.toLowerCase().includes(trimmed) ||
+        r.category.toLowerCase().includes(trimmed)
+    );
+  }, [db.recipes, joRecipeQuery]);
+
+  const formatRecipeOptionLabel = (r: ManufacturingDatabase['recipes'][number]) =>
+    `${r.code} (${r.revision}) — ${r.name}`;
 
   const allJobOrders = useMemo(() => {
     const map = new Map<string, JobOrder>();
@@ -307,11 +343,16 @@ export function JobOrdersView({
     });
   }, [db.recipes, db.materials, db.scales, selectedJo, weightUnit]);
 
-  const spawnHasShortfall = spawnPreview.some((p) => p.shortfallKg > 0.01);
+  const spawnHasShortfall = false;
 
   const handleCreateJobOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreateError(null);
+    const chosenRecipe = db.recipes.find((r) => r.id === joRecipeId);
+    if (!chosenRecipe || chosenRecipe.status !== 'Approved') {
+      setCreateError('Select an Approved master formulation from the list.');
+      return;
+    }
     setSaving(true);
     try {
       const created = await api.createJobOrder({
@@ -507,6 +548,9 @@ export function JobOrdersView({
                   setCreateError(null);
                   setJoSupervisor(activeUser.name);
                   const rec = db.recipes.find((r) => r.id === joRecipeId) ?? firstApprovedRecipe;
+                  if (rec && rec.id !== joRecipeId) setJoRecipeId(rec.id);
+                  setJoRecipeQuery('');
+                  setJoRecipeMenuOpen(false);
                   setJoTargetQty(String(kgToDisplay(500, weightUnit)));
                   setJoBatchLimit(String(kgToDisplay(rec?.standardBatchSizeKg ?? 250, weightUnit)));
                   setShowCreateModal(true);
@@ -643,8 +687,8 @@ export function JobOrdersView({
         {/* Right Job Order Detail */}
         {selectedJo ? (
           <section className="print-only-full lg:col-span-8 border border-slate-300 bg-white divide-y divide-slate-200">
-            <div className="p-6 flex flex-col sm:flex-row sm:items-start justify-between gap-4 bg-slate-100">
-              <div>
+            <div className="p-6 bg-slate-100">
+              <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                   <span className="font-mono font-semibold text-[#0047B3]">
                     {selectedJo.jobNumber}
@@ -663,80 +707,85 @@ export function JobOrdersView({
                 </p>
               </div>
 
-              <div className="no-print flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={exportJobOrderLogCsv}
-                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export Log</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Print</span>
-                </button>
-                {(selectedJo.status === 'Open' || selectedJo.status === 'In Production') && (
+              <div className="no-print mt-4 pt-3.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={saving || !canHoldJobOrder}
-                    onClick={openHoldModal}
-                    title={
-                      canHoldJobOrder
-                        ? 'Place this job order on urgent hold before or during weighing'
-                        : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
-                    }
-                    className="touch-key inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                    onClick={exportJobOrderLogCsv}
+                    className="touch-key h-9 inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap shrink-0"
                   >
-                    <PauseCircle className="w-3.5 h-3.5" />
-                    <span>Hold Job Order</span>
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export Log</span>
                   </button>
-                )}
-                {selectedJo.status === 'On Hold' && (
                   <button
                     type="button"
-                    disabled={saving || !canHoldJobOrder}
-                    onClick={() => void handleResumeJobOrder()}
-                    title={
-                      canHoldJobOrder
-                        ? 'Release hold and resume this job order'
-                        : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
-                    }
-                    className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                    onClick={() => window.print()}
+                    className="touch-key h-9 inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:border-slate-500 rounded whitespace-nowrap shrink-0"
                   >
-                    <PlayCircle className="w-3.5 h-3.5" />
-                    <span>{saving ? 'Resuming...' : 'Resume Job Order'}</span>
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print</span>
                   </button>
-                )}
-                {canDispatch &&
-                  selectedJo.status !== 'Completed' &&
-                  selectedJo.status !== 'Cancelled' &&
-                  selectedJo.status !== 'On Hold' && (
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(selectedJo.status === 'Open' || selectedJo.status === 'In Production') && (
                     <button
                       type="button"
-                      onClick={openSpawnModal}
-                      className="touch-key inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap"
+                      disabled={saving || !canHoldJobOrder}
+                      onClick={openHoldModal}
+                      title={
+                        canHoldJobOrder
+                          ? 'Place this job order on urgent hold before or during weighing'
+                          : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
+                      }
+                      className="touch-key h-9 inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-300 hover:bg-red-100 rounded whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
-                      <Play className="w-3.5 h-3.5" />
-                      <span>
-                        {remainingToBatchKg > 0
-                          ? `Send Batch to Floor (${formatWeight(Math.min(selectedJo.batchSizeLimitKg, remainingToBatchKg), weightUnit, 0)})`
-                          : 'Spawn Additional Batch'}
-                      </span>
+                      <PauseCircle className="w-3.5 h-3.5" />
+                      <span>Hold Job Order</span>
                     </button>
                   )}
-                {!canDispatch &&
-                  selectedJo.status !== 'Completed' &&
-                  selectedJo.status !== 'Cancelled' &&
-                  selectedJo.status !== 'On Hold' && (
-                    <span className="px-3 py-2 text-xs text-slate-600 border border-slate-300 bg-white rounded">
-                      Dispatch: Supervisor / Admin only
-                    </span>
+                  {selectedJo.status === 'On Hold' && (
+                    <button
+                      type="button"
+                      disabled={saving || !canHoldJobOrder}
+                      onClick={() => void handleResumeJobOrder()}
+                      title={
+                        canHoldJobOrder
+                          ? 'Release hold and resume this job order'
+                          : 'Enable "Hold / Resume Job Orders" in Users & Access for this user ID'
+                      }
+                      className="touch-key h-9 inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <PlayCircle className="w-3.5 h-3.5" />
+                      <span>{saving ? 'Resuming...' : 'Resume Job Order'}</span>
+                    </button>
                   )}
+                  {canDispatch &&
+                    selectedJo.status !== 'Completed' &&
+                    selectedJo.status !== 'Cancelled' &&
+                    selectedJo.status !== 'On Hold' && (
+                      <button
+                        type="button"
+                        onClick={openSpawnModal}
+                        className="touch-key h-9 inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>
+                          {remainingToBatchKg > 0
+                            ? `Send Batch to Floor (${formatWeight(Math.min(selectedJo.batchSizeLimitKg, remainingToBatchKg), weightUnit, 0)})`
+                            : 'Spawn Additional Batch'}
+                        </span>
+                      </button>
+                    )}
+                  {!canDispatch &&
+                    selectedJo.status !== 'Completed' &&
+                    selectedJo.status !== 'Cancelled' &&
+                    selectedJo.status !== 'On Hold' && (
+                      <span className="h-9 inline-flex items-center px-3 text-xs text-slate-600 border border-slate-300 bg-white rounded whitespace-nowrap">
+                        Dispatch: Supervisor / Admin only
+                      </span>
+                    )}
+                </div>
               </div>
             </div>
 
@@ -926,20 +975,20 @@ export function JobOrdersView({
 
               {linkedBatches.length === 0 ? (
                 <div className="p-6 border border-slate-200 bg-slate-50 text-center text-xs text-slate-600">
-                  No batches dispatched yet. Tap &ldquo;Send Batch to Floor&rdquo; to reserve FEFO raw material lots and start Batch 1.
+                  No batches dispatched yet. Tap &ldquo;Send Batch to Floor&rdquo; to prepare the weighing list and start Batch 1.
                 </div>
               ) : (
                 <div className="overflow-x-auto border border-slate-300">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
-                        <th className="py-3 px-4">Sequence &amp; Batch #</th>
-                        <th className="py-3 px-4">Finished Lot</th>
-                        <th className="py-3 px-4 text-right">Target</th>
-                        <th className="py-3 px-4 text-right">Actual Yield</th>
-                        <th className="py-3 px-4">Steps Recorded</th>
-                        <th className="py-3 px-4">Status</th>
-                        <th className="no-print py-3 px-4 text-right">Action</th>
+                        <th className="py-3 px-4 whitespace-nowrap">Sequence &amp; Batch #</th>
+                        <th className="py-3 px-4 whitespace-nowrap">Finished Lot</th>
+                        <th className="py-3 px-4 text-right whitespace-nowrap">Target</th>
+                        <th className="py-3 px-4 text-right whitespace-nowrap">Actual Yield</th>
+                        <th className="py-3 px-4 whitespace-nowrap">Steps Recorded</th>
+                        <th className="py-3 px-4 whitespace-nowrap">Status</th>
+                        <th className="no-print py-3 px-4 text-right whitespace-nowrap">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
@@ -949,7 +998,7 @@ export function JobOrdersView({
                           b.stepRecords?.filter((s) => s.status === 'Completed').length ?? 0;
                         return (
                           <tr key={b.id} className="hover:bg-blue-50/40">
-                            <td className="py-3 px-4">
+                            <td className="py-3 px-4 whitespace-nowrap">
                               <div className="font-mono font-semibold text-slate-900">
                                 {b.batchNumber}
                               </div>
@@ -957,21 +1006,21 @@ export function JobOrdersView({
                                 {b.batchSequenceLabel ?? 'Batch Run'} · {b.leadOperator}
                               </div>
                             </td>
-                            <td className="py-3 px-4 font-mono text-slate-800">
+                            <td className="py-3 px-4 font-mono text-slate-800 whitespace-nowrap">
                               {b.finishedLotCode}
                             </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
                               {formatKg(b.targetBatchSizeKg, 2, weightUnit)}
                             </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
                               {b.actualYieldKg !== undefined
                                 ? formatKg(b.actualYieldKg, 2, weightUnit)
                                 : 'In Progress'}
                             </td>
-                            <td className="py-3 px-4 font-mono tabular-nums text-slate-700">
+                            <td className="py-3 px-4 font-mono tabular-nums text-slate-700 whitespace-nowrap">
                               {doneSteps} / {totalSteps} SOP steps
                             </td>
-                            <td className="py-3 px-4">
+                            <td className="py-3 px-4 whitespace-nowrap">
                               <StatusLabel status={b.status} />
                             </td>
                             <td className="no-print py-3 px-4 text-right">
@@ -1008,15 +1057,15 @@ export function JobOrdersView({
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-200 text-slate-600 font-semibold">
-                      <th className="py-3 px-4">Timestamp</th>
-                      <th className="py-3 px-4">Batch #</th>
-                      <th className="py-3 px-4">Phase</th>
-                      <th className="py-3 px-4">Step / Action Recorded</th>
-                      <th className="py-3 px-4">Operator</th>
-                      <th className="py-3 px-4">Result</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Timestamp</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Batch #</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Phase</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Step / Action Recorded</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Operator</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Result</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
+                  <tbody className="divide-y divide-slate-200 align-top">
                     {selectedJoEvents.map((evt) => (
                       <tr key={evt.id} className="hover:bg-blue-50/40">
                         <td className="py-3 px-4 font-mono tabular-nums text-slate-500 whitespace-nowrap">
@@ -1026,14 +1075,14 @@ export function JobOrdersView({
                           {evt.batchNumber}
                         </td>
                         <td className="py-3 px-4 text-slate-700 whitespace-nowrap">{evt.phase}</td>
-                        <td className="py-3 px-4">
+                        <td className="py-3 px-4 min-w-[240px] leading-relaxed">
                           <div className="font-semibold text-slate-900">{evt.action}</div>
                           <div className="text-slate-600 mt-0.5">{evt.details}</div>
                         </td>
                         <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
                           {evt.operator}
                         </td>
-                        <td className="py-3 px-4">
+                        <td className="py-3 px-4 whitespace-nowrap">
                           <StatusLabel status={evt.status} />
                         </td>
                       </tr>
@@ -1092,25 +1141,199 @@ export function JobOrdersView({
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+              <div ref={joRecipePickerRef} className="relative">
+                <label
+                  htmlFor="jo-recipe-combobox"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
                   Master Formulation (Approved Only)
                 </label>
-                <select
-                  value={joRecipeId}
-                  onChange={(e) => {
-                    const rec = db.recipes.find((r) => r.id === e.target.value);
-                    setJoRecipeId(e.target.value);
-                    if (rec) setJoBatchLimit(String(kgToDisplay(rec.standardBatchSizeKg, weightUnit)));
-                  }}
-                  className="touch-key w-full px-3 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900"
-                >
-                  {db.recipes.map((r) => (
-                    <option key={r.id} value={r.id} disabled={r.status !== 'Approved'}>
-                      {r.code} ({r.revision}) — {r.name} {r.status !== 'Approved' ? `[${r.status} - Locked]` : ''}
-                    </option>
-                  ))}
-                </select>
+                <div className="relative flex items-center">
+                  <Search className="w-4 h-4 text-slate-400 pointer-events-none absolute left-3" />
+                  <input
+                    id="jo-recipe-combobox"
+                    type="text"
+                    role="combobox"
+                    aria-expanded={joRecipeMenuOpen}
+                    aria-autocomplete="list"
+                    aria-controls="jo-recipe-listbox"
+                    value={
+                      joRecipeMenuOpen
+                        ? joRecipeQuery
+                        : selectedJoRecipe
+                          ? formatRecipeOptionLabel(selectedJoRecipe)
+                          : ''
+                    }
+                    onFocus={() => {
+                      setJoRecipeMenuOpen(true);
+                      setJoRecipeQuery('');
+                      setJoRecipeHighlightIdx(0);
+                    }}
+                    onChange={(e) => {
+                      setJoRecipeMenuOpen(true);
+                      setJoRecipeQuery(e.target.value);
+                      setJoRecipeHighlightIdx(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setJoRecipeMenuOpen(false);
+                        setJoRecipeQuery('');
+                        return;
+                      }
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        if (!joRecipeMenuOpen) {
+                          setJoRecipeMenuOpen(true);
+                          return;
+                        }
+                        setJoRecipeHighlightIdx((prev) =>
+                          joRecipeFilteredList.length === 0
+                            ? 0
+                            : (prev + 1) % joRecipeFilteredList.length
+                        );
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        if (!joRecipeMenuOpen) {
+                          setJoRecipeMenuOpen(true);
+                          return;
+                        }
+                        setJoRecipeHighlightIdx((prev) =>
+                          joRecipeFilteredList.length === 0
+                            ? 0
+                            : (prev - 1 + joRecipeFilteredList.length) % joRecipeFilteredList.length
+                        );
+                        return;
+                      }
+                      if (e.key === 'Enter' && joRecipeMenuOpen) {
+                        const target = joRecipeFilteredList[joRecipeHighlightIdx];
+                        if (target && target.status === 'Approved') {
+                          e.preventDefault();
+                          setJoRecipeId(target.id);
+                          setJoBatchLimit(String(kgToDisplay(target.standardBatchSizeKg, weightUnit)));
+                          setJoRecipeMenuOpen(false);
+                          setJoRecipeQuery('');
+                        }
+                      }
+                    }}
+                    placeholder={
+                      selectedJoRecipe
+                        ? `Search 3+ letters (current: ${selectedJoRecipe.code})`
+                        : 'Type 3+ letters or pick from list...'
+                    }
+                    className="touch-key w-full pl-9 pr-16 py-2 text-sm border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0047B3]"
+                  />
+                  <div className="absolute right-1.5 flex items-center gap-0.5">
+                    {joRecipeMenuOpen && joRecipeQuery.length > 0 && (
+                      <button
+                        type="button"
+                        aria-label="Clear search"
+                        onClick={() => {
+                          setJoRecipeQuery('');
+                          setJoRecipeHighlightIdx(0);
+                        }}
+                        className="p-1.5 text-slate-400 hover:text-slate-700 rounded"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={joRecipeMenuOpen ? 'Close formulation list' : 'Open formulation list'}
+                      onClick={() => {
+                        setJoRecipeMenuOpen((open) => !open);
+                        setJoRecipeQuery('');
+                        setJoRecipeHighlightIdx(0);
+                      }}
+                      className="p-1.5 text-slate-500 hover:text-slate-800 rounded"
+                    >
+                      <ChevronDown
+                        className={`w-4 h-4 transition-transform ${joRecipeMenuOpen ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {joRecipeMenuOpen && (
+                  <div
+                    id="jo-recipe-listbox"
+                    role="listbox"
+                    className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-300 rounded shadow-lg overflow-hidden"
+                  >
+                    <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
+                      <span>
+                        {joRecipeQuery.trim().length >= 3
+                          ? `Showing ${joRecipeFilteredList.length} matching "${joRecipeQuery.trim()}"`
+                          : `Showing all ${db.recipes.length} formulations · type 3+ letters to filter`}
+                      </span>
+                      {selectedJoRecipe && (
+                        <span className="font-mono text-[#0047B3] font-semibold">
+                          Selected: {selectedJoRecipe.code}
+                        </span>
+                      )}
+                    </div>
+                    <ul className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                      {joRecipeFilteredList.length === 0 ? (
+                        <li className="px-3 py-4 text-center text-xs text-slate-500">
+                          No formulations match &ldquo;{joRecipeQuery.trim()}&rdquo;.
+                        </li>
+                      ) : (
+                        joRecipeFilteredList.map((r, idx) => {
+                          const isApproved = r.status === 'Approved';
+                          const isSelected = r.id === joRecipeId;
+                          const isHighlighted = idx === joRecipeHighlightIdx;
+                          return (
+                            <li key={r.id}>
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                disabled={!isApproved}
+                                onMouseEnter={() => setJoRecipeHighlightIdx(idx)}
+                                onClick={() => {
+                                  setJoRecipeId(r.id);
+                                  setJoBatchLimit(String(kgToDisplay(r.standardBatchSizeKg, weightUnit)));
+                                  setJoRecipeMenuOpen(false);
+                                  setJoRecipeQuery('');
+                                }}
+                                className={`w-full px-3 py-2.5 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                                  !isApproved
+                                    ? 'bg-slate-50 text-slate-400 cursor-not-allowed'
+                                    : isSelected
+                                      ? 'bg-blue-50 text-[#0047B3] font-semibold'
+                                      : isHighlighted
+                                        ? 'bg-slate-100 text-slate-900'
+                                        : 'bg-white text-slate-900 hover:bg-blue-50/50'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-medium">
+                                    <span className="font-mono font-semibold">{r.code}</span>{' '}
+                                    <span className="font-mono text-[11px] opacity-80">({r.revision})</span>{' '}
+                                    — {r.name}
+                                  </div>
+                                  <div className="text-[11px] opacity-75 mt-0.5">
+                                    {r.category} · Std {formatKg(r.standardBatchSizeKg, 0, weightUnit)}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`shrink-0 text-[11px] font-mono px-1.5 py-0.5 rounded border ${
+                                    isApproved
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-slate-100 text-slate-500 border-slate-200'
+                                  }`}
+                                >
+                                  {isApproved ? 'Approved' : `${r.status} · Locked`}
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })
+                      )}
+                    </ul>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1373,8 +1596,6 @@ export function JobOrdersView({
                       <th className="py-2 px-3">Ingredient</th>
                       <th className="py-2 px-3 text-right">Required</th>
                       <th className="py-2 px-3">Pack Split</th>
-                      <th className="py-2 px-3">FEFO Lot(s)</th>
-                      <th className="py-2 px-3 text-right">Stock</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
@@ -1392,20 +1613,6 @@ export function JobOrdersView({
                                   : ''
                               }`
                             : 'Scale weigh'}
-                        </td>
-                        <td className="py-2 px-3 font-mono text-slate-700">
-                          {row.picked.length > 0
-                            ? row.picked.map((p) => `${p.lotCode} (${formatWeight(p.takeKg, weightUnit, 2)})`).join(', ')
-                            : 'None available'}
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">
-                          {row.shortfallKg > 0.01 ? (
-                            <span className="text-red-700 font-semibold">
-                              Short {formatWeight(row.shortfallKg, weightUnit, 2)}
-                            </span>
-                          ) : (
-                            <span className="text-emerald-700 font-semibold">OK</span>
-                          )}
                         </td>
                       </tr>
                     ))}
@@ -1427,7 +1634,7 @@ export function JobOrdersView({
                   className="touch-key inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded disabled:opacity-40"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>{saving ? 'Dispatching...' : 'Reserve FEFO Lots & Start Batch'}</span>
+                  <span>{saving ? 'Dispatching...' : 'Start Batch'}</span>
                 </button>
               </div>
             </form>

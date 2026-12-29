@@ -916,7 +916,7 @@ export default function App() {
                   PC Process Control Suite
                 </div>
                 <div className="text-[11px] text-slate-600 mt-0.5">
-                  Formulations, QA, Inventory &amp; Devices
+                  Formulations, Weighing &amp; Scales
                 </div>
               </div>
 

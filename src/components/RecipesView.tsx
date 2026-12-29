@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  Download,
   Edit3,
   EyeOff,
   GitBranch,
@@ -21,6 +22,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Upload,
   X,
   XCircle
 } from 'lucide-react';
@@ -39,12 +41,13 @@ import type {
 import {
   computeRecipeMetrics,
   displayToKg,
-  formatCurrency,
+  downloadCsv,
   formatKg,
   formatWeight,
   formatWeightNumber,
   kgToDisplay
 } from '../utils/calculations';
+import { parseRecipeIngredientsCsv } from '../utils/csvImport';
 import { hasPermission } from '../utils/permissions';
 import { StatusLabel } from './StatusLabel';
 
@@ -408,6 +411,14 @@ export function RecipesView({
   const [formChangeSummary, setFormChangeSummary] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [showIngredientCsv, setShowIngredientCsv] = useState(false);
+  const [ingredientCsvText, setIngredientCsvText] = useState('');
+  const [ingredientCsvFileName, setIngredientCsvFileName] = useState('');
+  const [ingredientCsvMode, setIngredientCsvMode] = useState<'replace' | 'append'>('replace');
+  const [ingredientCsvNotice, setIngredientCsvNotice] = useState<string | null>(null);
+  const [ingredientCsvError, setIngredientCsvError] = useState<string | null>(null);
+  const [syncBatchSizeFromCsv, setSyncBatchSizeFromCsv] = useState(true);
+  const ingredientCsvInputRef = useRef<HTMLInputElement>(null);
 
   const openCreateModal = (base?: Recipe, isClone = false) => {
     if (base) {
@@ -474,10 +485,92 @@ export function RecipesView({
     setEditingCategoryDraft('');
     setNewCategoryDraft('');
     setFormError(null);
+    setShowIngredientCsv(false);
+    setIngredientCsvText('');
+    setIngredientCsvFileName('');
+    setIngredientCsvMode('replace');
+    setIngredientCsvNotice(null);
+    setIngredientCsvError(null);
+    setSyncBatchSizeFromCsv(true);
     setShowModal(true);
   };
 
   const totalPct = formIngredients.reduce((s, i) => s + (Number(i.percentage) || 0), 0);
+
+  const parsedIngredientCsv = useMemo(() => {
+    if (!ingredientCsvText.trim()) return null;
+    return parseRecipeIngredientsCsv(ingredientCsvText, db.materials, weightUnit);
+  }, [ingredientCsvText, db.materials, weightUnit]);
+
+  const handleDownloadIngredientTemplate = () => {
+    const sampleMats = db.materials.slice(0, 3);
+    const sampleRows: (string | number)[][] =
+      sampleMats.length >= 3
+        ? [
+            [sampleMats[0].sku, sampleMats[0].name, 'Dry Blend', 60, sampleMats[0].defaultTolerancePct ?? 0.5],
+            [sampleMats[1].sku, sampleMats[1].name, 'Wet Emulsion', 30, sampleMats[1].defaultTolerancePct ?? 0.5],
+            [sampleMats[2].sku, sampleMats[2].name, 'Finish & Inclusion', 10, sampleMats[2].defaultTolerancePct ?? 0.5]
+          ]
+        : sampleMats.length === 2
+        ? [
+            [sampleMats[0].sku, sampleMats[0].name, 'Dry Blend', 70, sampleMats[0].defaultTolerancePct ?? 0.5],
+            [sampleMats[1].sku, sampleMats[1].name, 'Wet Emulsion', 30, sampleMats[1].defaultTolerancePct ?? 0.5]
+          ]
+        : sampleMats.length === 1
+        ? [[sampleMats[0].sku, sampleMats[0].name, 'Dry Blend', 100, sampleMats[0].defaultTolerancePct ?? 0.5]]
+        : [
+            ['RM-SAMPLE-01', 'Sample Dry Ingredient', 'Dry Blend', 60, 0.5],
+            ['RM-SAMPLE-02', 'Sample Wet Ingredient', 'Wet Emulsion', 40, 0.2]
+          ];
+    downloadCsv(
+      'batchledger-formulation-ingredients-template.csv',
+      ['Material Code', 'Material Name', 'Stage', 'Formula %', 'Tolerance %'],
+      sampleRows
+    );
+  };
+
+  const handleIngredientCsvFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setIngredientCsvNotice(null);
+      setIngredientCsvError('CSV file is too large (max 2 MB).');
+      return;
+    }
+    const content = await file.text();
+    setIngredientCsvFileName(file.name);
+    setIngredientCsvText(content);
+    setIngredientCsvNotice(null);
+    setIngredientCsvError(null);
+    setShowIngredientCsv(true);
+  };
+
+  const handleApplyIngredientCsv = () => {
+    if (!parsedIngredientCsv || parsedIngredientCsv.ingredients.length === 0) return;
+    setFormIngredients((prev) =>
+      ingredientCsvMode === 'append'
+        ? [...prev, ...parsedIngredientCsv.ingredients]
+        : parsedIngredientCsv.ingredients
+    );
+    if (
+      parsedIngredientCsv.derivedFromWeight &&
+      syncBatchSizeFromCsv &&
+      parsedIngredientCsv.totalWeightKg &&
+      parsedIngredientCsv.totalWeightKg > 0
+    ) {
+      setFormBatchSize(
+        String(Math.round(kgToDisplay(parsedIngredientCsv.totalWeightKg, weightUnit) * 1000) / 1000)
+      );
+    }
+    setIngredientCsvError(null);
+    setIngredientCsvNotice(
+      `${ingredientCsvMode === 'append' ? 'Added' : 'Loaded'} ${parsedIngredientCsv.ingredients.length} ingredient(s) (${parsedIngredientCsv.totalPct.toFixed(2)}%).`
+    );
+    setIngredientCsvText('');
+    setIngredientCsvFileName('');
+    setFormError(null);
+  };
 
   const handleSaveRecipe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -777,7 +870,6 @@ export function RecipesView({
             ) : (
               filteredRecipes.map((recipe) => {
                 const active = selectedRecipe?.id === recipe.id;
-                const recMetrics = computeRecipeMetrics(recipe, db.materials, db.lots);
                 const revCount = (recipe.versionHistory?.length ?? 0) + 1;
                 return (
                   <li key={recipe.id}>
@@ -800,10 +892,6 @@ export function RecipesView({
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
                           {formatKg(recipe.standardBatchSizeKg, 0, weightUnit)} std
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          {formatCurrency(recMetrics.costPerKg)}/kg
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono text-slate-500">
@@ -1180,81 +1268,87 @@ export function RecipesView({
                 )}
 
                 {/* Interactive Batch Scaler Toolbar */}
-                <div className="p-5 bg-slate-50 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="text-xs font-medium text-slate-700 inline-flex items-center gap-1.5">
-                      <Scale className="w-3.5 h-3.5 text-[#0047B3]" />
-                      <span>Target Batch Weight ({weightUnit})</span>
-                    </label>
-                    <input
-                      type="number"
-                      min={weightUnit === 'g' ? 10 : 0.1}
-                      step="any"
-                      value={Number(kgToDisplay(targetScaleKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2))}
-                      onChange={(e) =>
-                        setTargetScaleKg(
-                          Math.max(0.01, displayToKg(Number(e.target.value) || 0, weightUnit))
-                        )
-                      }
-                      className="touch-key w-32 px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
-                    />
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
-                      {[0.5, 1, 2, 4].map((mult) => {
-                        const val = Math.round(selectedRecipe.standardBatchSizeKg * mult * 100) / 100;
-                        const active = Math.abs(targetScaleKg - val) < 0.01;
-                        return (
-                          <button
-                            key={mult}
-                            type="button"
-                            onClick={() => setTargetScaleKg(val)}
-                            className={`touch-key px-3 py-1.5 text-xs font-mono rounded transition-colors whitespace-nowrap shrink-0 ${
-                              active
-                                ? 'bg-[#0047B3] text-white font-semibold'
-                                : 'text-slate-700 hover:bg-slate-200/70'
-                            }`}
-                          >
-                            {mult}x
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => setTargetScaleKg(Math.max(1, metrics.maxFeasibleBatchKg))}
-                        className="touch-key px-3 py-1.5 text-xs font-semibold text-[#0047B3] hover:bg-blue-100 rounded transition-colors whitespace-nowrap shrink-0"
-                        title={`Max feasible based on ${metrics.limitingMaterial}`}
-                      >
-                        Max Stock ({formatKg(metrics.maxFeasibleBatchKg, 0, weightUnit)})
-                      </button>
+                <div className="p-5 bg-slate-50 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                  <div className="flex flex-wrap items-end gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1.5">
+                        <Scale className="w-3.5 h-3.5 text-[#0047B3]" />
+                        <span>Target Batch Weight ({weightUnit})</span>
+                      </label>
+                      <input
+                        type="number"
+                        min={weightUnit === 'g' ? 10 : 0.1}
+                        step="any"
+                        value={Number(kgToDisplay(targetScaleKg, weightUnit).toFixed(weightUnit === 'g' ? 0 : 2))}
+                        onChange={(e) =>
+                          setTargetScaleKg(
+                            Math.max(0.01, displayToKg(Number(e.target.value) || 0, weightUnit))
+                          )
+                        }
+                        className="touch-key h-10 w-36 px-3 text-sm font-mono font-semibold tabular-nums bg-white border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#0047B3]"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-600">
+                        Quick Scale
+                      </div>
+                      <div className="inline-flex h-10 items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+                        {[0.5, 1, 2, 4].map((mult) => {
+                          const val = Math.round(selectedRecipe.standardBatchSizeKg * mult * 100) / 100;
+                          const active = Math.abs(targetScaleKg - val) < 0.01;
+                          return (
+                            <button
+                              key={mult}
+                              type="button"
+                              onClick={() => setTargetScaleKg(val)}
+                              className={`touch-key h-full px-3 text-xs font-mono rounded transition-colors whitespace-nowrap shrink-0 flex items-center justify-center ${
+                                active
+                                  ? 'bg-[#0047B3] text-white font-semibold'
+                                  : 'text-slate-700 hover:bg-slate-200/70'
+                              }`}
+                            >
+                              {mult}x
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded self-start">
-                    {(['kg', 'g', 'lbs'] as const).map((unit) => (
-                      <button
-                        key={unit}
-                        type="button"
-                        onClick={() => setScaleUnit(unit)}
-                        className={`touch-key px-3 py-1.5 text-xs font-semibold rounded whitespace-nowrap shrink-0 ${
-                          scaleUnit === unit
-                            ? 'bg-[#0047B3] text-white'
-                            : 'text-slate-700 hover:bg-slate-200/70'
-                        }`}
-                      >
-                        {unit}
-                      </button>
-                    ))}
+                  <div className="space-y-1.5 shrink-0">
+                    <div className="text-[11px] font-semibold text-slate-600">
+                      Display Unit
+                    </div>
+                    <div className="inline-flex h-10 items-center gap-1 p-1 bg-slate-100 border border-slate-300 rounded">
+                      {(['kg', 'g', 'lbs'] as const).map((unit) => (
+                        <button
+                          key={unit}
+                          type="button"
+                          onClick={() => setScaleUnit(unit)}
+                          className={`touch-key h-full px-3 text-xs font-semibold rounded whitespace-nowrap shrink-0 flex items-center justify-center ${
+                            scaleUnit === unit
+                              ? 'bg-[#0047B3] text-white'
+                              : 'text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {unit}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
                 {/* Key Formulation Rollup Metrics */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-slate-200 bg-white">
+                <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 bg-white">
                   <div className="p-4">
-                    <div className="text-xs text-slate-600">Material Cost / kg</div>
+                    <div className="text-xs text-slate-600">Target Batch Weight</div>
                     <div className="mt-1 text-base font-semibold font-mono tabular-nums text-slate-900">
-                      {formatCurrency(metrics.costPerKg)}
+                      {displayMass(targetScaleKg)}
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                      {formatCurrency(metrics.totalBatchCost)} / batch
+                      {selectedRecipe.ingredients.length}{' '}
+                      {selectedRecipe.ingredients.length === 1 ? 'ingredient' : 'ingredients'}
                     </div>
                   </div>
                   <div className="p-4">
@@ -1265,7 +1359,7 @@ export function RecipesView({
                       {displayMass(metrics.expectedOutputKg)}
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                      {formatCurrency(metrics.costPerOutputKg)} / net kg
+                      {displayMass(Math.max(0, targetScaleKg - metrics.expectedOutputKg))} expected loss
                     </div>
                   </div>
                   <div className="p-4">
@@ -1274,15 +1368,6 @@ export function RecipesView({
                       {metrics.allergens.length > 0 ? metrics.allergens.join(', ') : 'None (Top-9 Free)'}
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5">FALCPA / FASTER rollup</div>
-                  </div>
-                  <div className="p-4">
-                    <div className="text-xs text-slate-600">Limiting Ingredient</div>
-                    <div className="mt-1 text-sm font-semibold text-slate-900 truncate">
-                      {metrics.limitingMaterial ?? 'N/A'}
-                    </div>
-                    <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                      Supports {formatKg(metrics.maxFeasibleBatchKg, 1, weightUnit)}
-                    </div>
                   </div>
                 </div>
 
@@ -1296,8 +1381,6 @@ export function RecipesView({
                         <th className="py-3 px-4 text-right">Formula %</th>
                         <th className="py-3 px-4 text-right">Tol. ±%</th>
                         <th className="py-3 px-4 text-right">Scaled Mass</th>
-                        <th className="py-3 px-4 text-right">Unreserved Stock</th>
-                        <th className="py-3 px-4 text-right">Line Cost</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-sm">
@@ -1334,20 +1417,6 @@ export function RecipesView({
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0047B3]">
                             {displayMass(line.targetKg)}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
-                            {line.shortfallKg > 0 ? (
-                              <span className="text-red-700 font-semibold">
-                                {formatKg(line.unreservedKg, 2, weightUnit)} (Short {formatKg(line.shortfallKg, 2, weightUnit)})
-                              </span>
-                            ) : (
-                              <span className="text-emerald-700 font-semibold">
-                                {formatKg(line.unreservedKg, 2, weightUnit)}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                            {isConfidentialMasked ? '***' : formatCurrency(line.lineCost)}
                           </td>
                         </tr>
                       ))}
@@ -2112,7 +2181,7 @@ export function RecipesView({
               </label>
 
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
                       Ingredient Formula Matrix (Must equal 100.00%)
@@ -2128,6 +2197,22 @@ export function RecipesView({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowIngredientCsv((prev) => !prev);
+                        setIngredientCsvNotice(null);
+                      }}
+                      className={`touch-key inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded ${
+                        showIngredientCsv
+                          ? 'text-white bg-[#0047B3] border-[#0047B3]'
+                          : 'text-[#0047B3] bg-white border-[#0047B3]/40 hover:bg-blue-50'
+                      }`}
+                      title="Upload or paste ingredients from a CSV file"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Upload CSV</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
@@ -2166,6 +2251,254 @@ export function RecipesView({
                     </button>
                   </div>
                 </div>
+
+                {showIngredientCsv && (
+                  <div className="p-4 border border-[#0047B3]/30 bg-blue-50/40 rounded-md space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-slate-900">
+                          Import Ingredients from CSV
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Columns: <span className="font-mono">Material Code</span> (or{' '}
+                          <span className="font-mono">Material Name</span>),{' '}
+                          <span className="font-mono">Stage</span>,{' '}
+                          <span className="font-mono">Formula %</span> (or{' '}
+                          <span className="font-mono">Weight ({weightUnit})</span>),{' '}
+                          <span className="font-mono">Tolerance %</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleDownloadIngredientTemplate}
+                          className="touch-key inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:border-[#0047B3] hover:text-[#0047B3] rounded"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Template</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowIngredientCsv(false);
+                            setIngredientCsvNotice(null);
+                          }}
+                          aria-label="Close CSV import panel"
+                          className="p-1.5 text-slate-500 hover:text-slate-800 rounded"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <input
+                        ref={ingredientCsvInputRef}
+                        type="file"
+                        accept=".csv,text/csv"
+                        onChange={(e) => void handleIngredientCsvFileChange(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => ingredientCsvInputRef.current?.click()}
+                        className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0047B3] hover:bg-[#003994] rounded"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Choose .csv File</span>
+                      </button>
+                      {ingredientCsvFileName && (
+                        <span className="text-xs font-mono text-[#0047B3] truncate max-w-[220px]">
+                          {ingredientCsvFileName}
+                        </span>
+                      )}
+                      <div className="inline-flex items-center border border-slate-300 rounded overflow-hidden bg-white text-xs ml-auto">
+                        <button
+                          type="button"
+                          onClick={() => setIngredientCsvMode('replace')}
+                          className={`px-2.5 py-1.5 font-medium ${
+                            ingredientCsvMode === 'replace'
+                              ? 'bg-[#0047B3] text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Replace List
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIngredientCsvMode('append')}
+                          className={`px-2.5 py-1.5 font-medium border-l border-slate-300 ${
+                            ingredientCsvMode === 'append'
+                              ? 'bg-[#0047B3] text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Append Rows
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={ingredientCsvText}
+                      onChange={(e) => {
+                        setIngredientCsvText(e.target.value);
+                        setIngredientCsvNotice(null);
+                      }}
+                      placeholder={`Material Code,Material Name,Stage,Formula %,Tolerance %\n${
+                        db.materials[0]?.sku ?? 'RM-001'
+                      },${db.materials[0]?.name ?? 'Ingredient A'},Dry Blend,60,0.5`}
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 placeholder:text-slate-400"
+                    />
+
+                    {ingredientCsvError && (
+                      <div className="p-2.5 border border-red-300 bg-red-50 text-xs text-red-800 rounded">
+                        {ingredientCsvError}
+                      </div>
+                    )}
+
+                    {ingredientCsvNotice && (
+                      <div className="p-2.5 border border-emerald-300 bg-emerald-50 text-xs text-emerald-800 rounded">
+                        {ingredientCsvNotice}
+                      </div>
+                    )}
+
+                    {parsedIngredientCsv && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-slate-800">
+                            Preview: {parsedIngredientCsv.rows.length} matched of{' '}
+                            {parsedIngredientCsv.totalRows} row(s) · Sum:{' '}
+                            <span
+                              className={`font-mono tabular-nums font-semibold ${
+                                Math.abs(parsedIngredientCsv.totalPct - 100) <= 0.05
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {parsedIngredientCsv.totalPct.toFixed(2)}%
+                            </span>
+                            {parsedIngredientCsv.derivedFromWeight &&
+                              parsedIngredientCsv.totalWeightKg !== undefined && (
+                                <span className="text-slate-600 font-mono">
+                                  {' '}
+                                  (auto-converted from{' '}
+                                  {formatWeight(parsedIngredientCsv.totalWeightKg, weightUnit)})
+                                </span>
+                              )}
+                          </span>
+                          {parsedIngredientCsv.errors.length > 0 && (
+                            <span className="text-red-700 font-medium">
+                              {parsedIngredientCsv.errors.length} issue(s)
+                            </span>
+                          )}
+                        </div>
+
+                        {parsedIngredientCsv.errors.length > 0 && (
+                          <div className="p-2.5 border border-red-200 bg-red-50 rounded text-[11px] text-red-800 space-y-0.5 max-h-24 overflow-y-auto">
+                            {parsedIngredientCsv.errors.map((errMsg, idx) => (
+                              <div key={idx}>{errMsg}</div>
+                            ))}
+                          </div>
+                        )}
+
+                        {parsedIngredientCsv.rows.length > 0 && (
+                          <div className="border border-slate-300 bg-white rounded overflow-auto max-h-52">
+                            <table className="w-full text-[11px] border-collapse">
+                              <thead className="sticky top-0 bg-slate-100 text-slate-600 border-b border-slate-300">
+                                <tr>
+                                  <th className="py-1.5 px-2 text-left font-semibold">#</th>
+                                  <th className="py-1.5 px-2 text-left font-semibold">SKU</th>
+                                  <th className="py-1.5 px-2 text-left font-semibold">Material</th>
+                                  <th className="py-1.5 px-2 text-left font-semibold">Stage</th>
+                                  {parsedIngredientCsv.derivedFromWeight && (
+                                    <th className="py-1.5 px-2 text-right font-semibold">
+                                      Weight
+                                    </th>
+                                  )}
+                                  <th className="py-1.5 px-2 text-right font-semibold">%</th>
+                                  <th className="py-1.5 px-2 text-right font-semibold">Tol ±%</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {parsedIngredientCsv.rows.map((r, idx) => (
+                                  <tr key={`${r.lineNum}-${idx}`}>
+                                    <td className="py-1 px-2 font-mono text-slate-500">
+                                      {idx + 1}
+                                    </td>
+                                    <td className="py-1 px-2 font-mono text-slate-900">
+                                      {r.matchedSku}
+                                    </td>
+                                    <td className="py-1 px-2 text-slate-800">{r.matchedName}</td>
+                                    <td className="py-1 px-2 text-slate-600">{r.stage}</td>
+                                    {parsedIngredientCsv.derivedFromWeight && (
+                                      <td className="py-1 px-2 font-mono tabular-nums text-right text-slate-700">
+                                        {r.weightKg !== undefined
+                                          ? formatWeight(r.weightKg, weightUnit)
+                                          : '—'}
+                                      </td>
+                                    )}
+                                    <td className="py-1 px-2 font-mono tabular-nums text-right text-slate-900">
+                                      {r.percentage.toFixed(2)}%
+                                    </td>
+                                    <td className="py-1 px-2 font-mono tabular-nums text-right text-slate-600">
+                                      ±{r.tolerancePct.toFixed(2)}%
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {parsedIngredientCsv.derivedFromWeight &&
+                          parsedIngredientCsv.totalWeightKg &&
+                          parsedIngredientCsv.totalWeightKg > 0 ? (
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={syncBatchSizeFromCsv}
+                                onChange={(e) => setSyncBatchSizeFromCsv(e.target.checked)}
+                                className="w-3.5 h-3.5 rounded border-slate-400 text-[#0047B3]"
+                              />
+                              <span>
+                                Update Standard Batch Size to{' '}
+                                {formatWeight(parsedIngredientCsv.totalWeightKg, weightUnit)}
+                              </span>
+                            </label>
+                          ) : (
+                            <span />
+                          )}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIngredientCsvText('');
+                                setIngredientCsvFileName('');
+                                setIngredientCsvNotice(null);
+                              }}
+                              className="touch-key px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:border-slate-500"
+                            >
+                              Clear
+                            </button>
+                            <button
+                              type="button"
+                              disabled={parsedIngredientCsv.ingredients.length === 0}
+                              onClick={handleApplyIngredientCsv}
+                              className="touch-key inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded disabled:opacity-40"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>
+                                Apply {parsedIngredientCsv.ingredients.length} Ingredient(s)
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="border border-slate-300 divide-y divide-slate-200">
                   <div className="grid grid-cols-12 gap-2 px-2.5 py-2 bg-slate-50 text-[11px] font-semibold text-slate-600">

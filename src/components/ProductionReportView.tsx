@@ -12,7 +12,6 @@ import {
 import type { ManufacturingDatabase, WorkstationUser } from '../types';
 import {
   downloadCsv,
-  formatCurrency,
   formatKg,
   formatWeight
 } from '../utils/calculations';
@@ -304,7 +303,7 @@ export function ProductionReportView({
       </section>
 
       {/* Summary KPI Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 border border-slate-300 bg-white divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+      <section className="grid grid-cols-1 sm:grid-cols-3 border border-slate-300 bg-white divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
         <div className="p-5">
           <div className="text-xs font-medium text-slate-600">Finished Product Output</div>
           <div className="mt-2 text-2xl font-semibold text-emerald-700 font-mono tabular-nums">
@@ -348,19 +347,6 @@ export function ProductionReportView({
             Loss {formatKg(summary.totalProcessLossKg, 2, weightUnit)} · Scrap{' '}
             {formatKg(summary.totalDirectScrapKg + summary.totalRejectedKg, 2, weightUnit)}
             {summary.overallWastagePct !== null ? ` · ${summary.overallWastagePct.toFixed(2)}%` : ''}
-          </div>
-        </div>
-
-        <div className="p-5">
-          <div className="text-xs font-medium text-slate-600">Material Spend &amp; Wastage Cost</div>
-          <div className="mt-2 text-2xl font-semibold text-slate-900 font-mono tabular-nums">
-            {formatCurrency(summary.totalWastageCost)}
-          </div>
-          <div className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
-            Out of {formatCurrency(summary.totalConsumedCost)} consumed
-            {summary.totalConsumedCost > 0
-              ? ` (${((summary.totalWastageCost / summary.totalConsumedCost) * 100).toFixed(2)}%)`
-              : ''}
           </div>
         </div>
       </section>
@@ -514,7 +500,6 @@ export function ProductionReportView({
                         <th className="py-3 px-4 text-right">Process Loss</th>
                         <th className="py-3 px-4 text-right">Rejected</th>
                         <th className="py-3 px-4 text-right">Total Wastage</th>
-                        <th className="py-3 px-4 text-right">Est. Waste Cost</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-sm">
@@ -570,9 +555,6 @@ export function ProductionReportView({
                               '—'
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
-                            {formatCurrency(fp.wastageCost)}
-                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -602,11 +584,6 @@ export function ProductionReportView({
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           {formatKg(summary.totalProcessLossKg + summary.totalRejectedKg, 2, weightUnit)}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {formatCurrency(
-                            finishedProducts.reduce((s, p) => s + p.wastageCost, 0)
-                          )}
                         </td>
                       </tr>
                     </tfoot>
@@ -650,7 +627,6 @@ export function ProductionReportView({
                         <th className="py-3 px-4 text-right">Process Loss Share</th>
                         <th className="py-3 px-4 text-right">Direct Scrap</th>
                         <th className="py-3 px-4 text-right">Total Wastage</th>
-                        <th className="py-3 px-4 text-right">Waste Cost</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-sm">
@@ -713,9 +689,6 @@ export function ProductionReportView({
                                 </div>
                               )}
                             </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
-                              {formatCurrency(rm.wastageCost)}
-                            </td>
                           </tr>
                         );
                       })}
@@ -749,9 +722,6 @@ export function ProductionReportView({
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           {formatWeight(summary.totalCombinedWastageKg, weightUnit, 3)}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {formatCurrency(summary.totalWastageCost)}
                         </td>
                       </tr>
                     </tfoot>

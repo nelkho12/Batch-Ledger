@@ -266,7 +266,7 @@ export function BatchingView({
     });
   }, [db.recipes, db.materials, db.lots, newRecipeId, newBatchSizeInput, weightUnit]);
 
-  const modalHasShortfall = modalPreview.some((p) => p.shortfallKg > 0.01);
+  const modalHasShortfall = false;
 
   const handleStartBatch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -586,7 +586,7 @@ export function BatchingView({
           </div>
           <p className="text-emerald-800">
             {canFinishNow
-              ? `Weighed total ${formatWeight(weighedSumKg, weightUnit, 2)}. Press Finish to deduct stock${
+              ? `Weighed total ${formatWeight(weighedSumKg, weightUnit, 2)}. Press Finish to complete weighing${
                   isFulfillAction && linkedJobOrder
                     ? `, fulfill ${linkedJobOrder.jobNumber},`
                     : ''
@@ -1209,7 +1209,7 @@ export function BatchingView({
           <div className="bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden max-w-3xl w-full max-h-[90vh] flex flex-col">
             <div className="px-6 py-4 bg-[#0047B3] border-b-2 border-[#003380] flex items-center justify-between text-white">
               <h2 className="text-base font-display font-semibold text-white">
-                Start Production Batch (Automated FEFO Lot Allocation)
+                Start Production Batch
               </h2>
               <button
                 type="button"
@@ -1343,7 +1343,7 @@ export function BatchingView({
 
               <div>
                 <h3 className="text-xs font-semibold text-slate-900 mb-2">
-                  Live FEFO Lot Allocation Preview (Released Stock Only)
+                  Ingredient Weigh-Out Preview
                 </h3>
                 <div className="border border-slate-300 overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
@@ -1351,8 +1351,6 @@ export function BatchingView({
                       <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-medium">
                         <th className="py-2 px-3">Ingredient</th>
                         <th className="py-2 px-3 text-right">Required</th>
-                        <th className="py-2 px-3">FEFO Lot(s) Selected</th>
-                        <th className="py-2 px-3 text-right">Stock Check</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
@@ -1364,28 +1362,6 @@ export function BatchingView({
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
                             {formatWeight(row.targetKg, weightUnit, 3)}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-slate-700">
-                            {row.picked.length > 0
-                              ? row.picked
-                                  .map(
-                                    (p) =>
-                                      `${p.lotCode} (${formatWeight(p.takeKg, weightUnit, 2)} · exp ${p.expiryDate})`
-                                  )
-                                  .join(', ')
-                              : 'None eligible'}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {row.shortfallKg > 0.01 ? (
-                              <span className="text-red-700 font-semibold">
-                                Short {formatWeight(row.shortfallKg, weightUnit, 2)}
-                                {row.quarantineKg > 0
-                                  ? ` (${formatWeight(row.quarantineKg, weightUnit, 1)} in Quarantine)`
-                                  : ''}
-                              </span>
-                            ) : (
-                              <span className="text-emerald-700 font-semibold">OK</span>
-                            )}
                           </td>
                         </tr>
                       ))}
@@ -1408,7 +1384,7 @@ export function BatchingView({
                   className="touch-key inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-[#059669] hover:bg-[#047857] rounded disabled:opacity-40"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>{saving ? 'Allocating Lots...' : 'Reserve FEFO Lots & Start Batch'}</span>
+                  <span>{saving ? 'Allocating Lots...' : 'Start Batch'}</span>
                 </button>
               </div>
             </form>

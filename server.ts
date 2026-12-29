@@ -3697,19 +3697,13 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
   if (!nextLot) {
     nextLot = currentLot;
   }
-  if (!nextLot || nextLot.qaStatus !== 'Released') {
+  const isOpenStockFallback = !nextLot && !currentLot && lotEntry.lotId.startsWith('open-');
+  if (!isOpenStockFallback && (!nextLot || nextLot.qaStatus !== 'Released')) {
     res.status(400).json({ error: 'No Released inventory lot available to absorb remainder.' });
     return;
   }
 
-  if (nextLot.id !== currentLot?.id) {
-    const freeOnNext = roundKg(nextLot.qtyAvailableKg - nextLot.qtyReservedKg);
-    if (freeOnNext + 0.001 < remainderKg) {
-      res.status(400).json({
-        error: `Selected next lot ${nextLot.lotCode} only has ${freeOnNext.toFixed(3)} kg free (need ${remainderKg.toFixed(3)} kg).`
-      });
-      return;
-    }
+  if (nextLot && nextLot.id !== currentLot?.id) {
     if (currentLot) {
       currentLot.qtyReservedKg = Math.max(0, roundKg(currentLot.qtyReservedKg - remainderKg));
     }
@@ -3740,8 +3734,22 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
   }
   lotEntry.partialWeighCount = (lotEntry.partialWeighCount ?? 0) + 1;
 
+  const nextTarget = nextLot
+    ? {
+        id: nextLot.id,
+        lotCode: nextLot.lotCode,
+        coaNumber: nextLot.coaNumber,
+        unitCostPerKg: nextLot.unitCostPerKg
+      }
+    : {
+        id: lotEntry.lotId,
+        lotCode: lotEntry.lotCode,
+        coaNumber: lotEntry.coaNumber,
+        unitCostPerKg: lotEntry.unitCostPerKg
+      };
+
   const existingSecond = alloc.lotsUsed.find(
-    (l) => l.lotId === nextLot.id && !l.verified && l.entryId !== lotEntry.entryId
+    (l) => l.lotId === nextTarget.id && !l.verified && l.entryId !== lotEntry.entryId
   );
   if (existingSecond) {
     if (!existingSecond.entryId) existingSecond.entryId = makeId('le');
@@ -3749,12 +3757,12 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
   } else {
     alloc.lotsUsed.push({
       entryId: makeId('le'),
-      lotId: nextLot.id,
-      lotCode: nextLot.lotCode,
-      coaNumber: nextLot.coaNumber,
+      lotId: nextTarget.id,
+      lotCode: nextTarget.lotCode,
+      coaNumber: nextTarget.coaNumber,
       allocatedKg: remainderKg,
       verified: false,
-      unitCostPerKg: nextLot.unitCostPerKg,
+      unitCostPerKg: nextTarget.unitCostPerKg,
       partialWeighCount: (lotEntry.partialWeighCount ?? 1)
     });
   }
@@ -3782,8 +3790,8 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
       ? `Full ${packUnitLabel} Confirmed: ${alloc.materialName}`
       : `Partial Weigh Split: ${alloc.materialName}`,
     details: isFullPack
-      ? `Confirmed 1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) from ${lotEntry.lotCode}; remaining balance ${remainderKg.toFixed(3)} kg on ${nextLot.lotCode}.`
-      : `Confirmed ${partialKg.toFixed(3)} kg from ${lotEntry.lotCode}; split remaining ${remainderKg.toFixed(3)} kg onto ${nextLot.lotCode}.`,
+      ? `Confirmed 1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) from ${lotEntry.lotCode}; remaining balance ${remainderKg.toFixed(3)} kg on ${nextTarget.lotCode}.`
+      : `Confirmed ${partialKg.toFixed(3)} kg from ${lotEntry.lotCode}; split remaining ${remainderKg.toFixed(3)} kg onto ${nextTarget.lotCode}.`,
     operator: op,
     status: 'Completed'
   });
@@ -3795,8 +3803,8 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
       ? `Full Pack Confirmed (${alloc.materialName})`
       : `Partial Weighing Split (${alloc.materialName})`,
     details: isFullPack
-      ? `1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg remaining on ${nextLot.lotCode}`
-      : `${partialKg.toFixed(3)} kg on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg split to ${nextLot.lotCode}`,
+      ? `1 × ${partialKg.toFixed(3)} kg ${packUnitLabel} (#${confirmedPacksSoFar + 1}) on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg remaining on ${nextTarget.lotCode}`
+      : `${partialKg.toFixed(3)} kg on ${lotEntry.lotCode} -> ${remainderKg.toFixed(3)} kg split to ${nextTarget.lotCode}`,
     operator: op
   });
 
@@ -3883,38 +3891,7 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
   );
   const factor = (materialTargetKg + excessKg) / materialTargetKg;
 
-  // Verify stock availability for scaling up remaining lots before mutating
-  for (const alloc of batch.allocations) {
-    for (const l of alloc.lotsUsed) {
-      const isTarget =
-        alloc.materialId === targetAlloc.materialId &&
-        (targetLotEntry.entryId ? l.entryId === targetLotEntry.entryId : l.lotId === targetLotEntry.lotId);
-      if (isTarget) {
-        const extra = roundKg(actualKg - l.allocatedKg);
-        const lotObj = db.lots.find((x) => x.id === l.lotId);
-        const free = lotObj ? roundKg(lotObj.qtyAvailableKg - lotObj.qtyReservedKg) : 0;
-        if (extra > free + 0.001) {
-          res.status(400).json({
-            error: `Insufficient unreserved stock on ${l.lotCode} for overdosed quantity (+${extra.toFixed(3)} kg needed, ${free.toFixed(3)} kg free).`
-          });
-          return;
-        }
-      } else if (!l.verified) {
-        const nextAllocKg = roundKg(l.allocatedKg * factor);
-        const extra = roundKg(nextAllocKg - l.allocatedKg);
-        const lotObj = db.lots.find((x) => x.id === l.lotId);
-        const free = lotObj ? roundKg(lotObj.qtyAvailableKg - lotObj.qtyReservedKg) : 0;
-        if (extra > free + 0.001) {
-          res.status(400).json({
-            error: `Cannot recalculate recipe: ${alloc.materialName} (${l.lotCode}) needs +${extra.toFixed(3)} kg more, only ${free.toFixed(3)} kg unreserved.`
-          });
-          return;
-        }
-      }
-    }
-  }
-
-  // Apply reservations & scaled targets
+  // Apply reservations & scaled targets (no free-stock volume block)
   const nowIso = new Date().toISOString();
   for (const alloc of batch.allocations) {
     let allocSum = 0;
@@ -4071,25 +4048,6 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
       return;
     }
     scaleFactor = desiredRemainingKg / unweighedSumKg;
-  }
-
-  // Validate unreserved stock for any upward scale before mutating
-  for (const alloc of batch.allocations) {
-    for (const l of alloc.lotsUsed) {
-      if (l.verified) continue;
-      const nextAllocKg = roundKg(l.allocatedKg * scaleFactor);
-      const delta = roundKg(nextAllocKg - l.allocatedKg);
-      if (delta > 0.001) {
-        const lotObj = db.lots.find((x) => x.id === l.lotId);
-        const free = lotObj ? roundKg(lotObj.qtyAvailableKg - lotObj.qtyReservedKg) : 0;
-        if (delta > free + 0.001) {
-          res.status(400).json({
-            error: `Insufficient stock on ${alloc.materialName} (${l.lotCode}): needs +${delta.toFixed(3)} kg more (${free.toFixed(3)} kg free).`
-          });
-          return;
-        }
-      }
-    }
   }
 
   const nowIso = new Date().toISOString();

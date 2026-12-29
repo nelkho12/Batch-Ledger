@@ -2123,10 +2123,19 @@ export function WeighingTerminal({
                           <span className="font-semibold text-slate-900">{selectedRow.materialName}</span>
                         </div>
                         <div>
-                          <span className="text-slate-500">Lot / COA:</span>{' '}
-                          <span className="font-semibold text-slate-900">
-                            {selectedRow.lotCode} · {selectedRow.coaNumber}
-                          </span>
+                          {selectedRow.lotCode && selectedRow.lotCode !== 'OPEN-STOCK' ? (
+                            <>
+                              <span className="text-slate-500">Lot / COA:</span>{' '}
+                              <span className="font-semibold text-slate-900">
+                                {selectedRow.lotCode} · {selectedRow.coaNumber}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-slate-500">Code:</span>{' '}
+                              <span className="font-semibold text-slate-900">{selectedRow.sku}</span>
+                            </>
+                          )}
                         </div>
                         <div>
                           <span className="text-slate-500">Last Result:</span>{' '}
@@ -2984,7 +2993,7 @@ export function WeighingTerminal({
                       (!activeMaterial.bagWeightKg || activeMaterial.bagWeightKg <= 0) &&
                       selectedRow.allocatedKg >= 10 && (
                         <div className="px-3.5 py-2 rounded border border-slate-200 bg-slate-50 text-[11px] text-slate-600">
-                          No packing size set for <span className="font-semibold text-slate-800">{activeMaterial.name}</span>. Set its Packing Size (e.g. 25 kg or 50 kg per bag) in Inventory to enable full-pack check-off buttons.
+                          No packing size set for <span className="font-semibold text-slate-800">{activeMaterial.name}</span>. Set its Packing Size (e.g. 25 kg or 50 kg per bag) in Raw Materials to enable full-pack check-off buttons.
                         </div>
                       )
                     )
@@ -3030,7 +3039,7 @@ export function WeighingTerminal({
                       type="button"
                       disabled={saving || targetBatch.paused}
                       onClick={() => void handleConfirmWeight(true)}
-                      title="Verify pre-weighed bag/drum by COA & label weight without scale capture"
+                      title="Confirm pre-weighed bag/drum by label weight without scale capture"
                       className="touch-key min-h-[60px] inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-white hover:bg-blue-50 border-2 border-[#0047B3] text-[#0047B3] rounded disabled:opacity-40 whitespace-nowrap"
                     >
                       <PackageCheck className="w-4 h-4" />
@@ -3040,29 +3049,16 @@ export function WeighingTerminal({
                 </div>
               )}
 
-              {/* Partial Weighing Lot Split Drawer */}
+              {/* Partial Weighing Split Drawer */}
               {!isFreeWeigh && targetBatch && selectedRow && showPartialPanel && canOperateScale && (
                 <div className="p-4 bg-blue-50 border border-[#0047B3]/40 space-y-3 text-xs">
                   <div className="font-semibold text-[#0047B3]">
-                    Partial Weighing Split: {formatWeight(netScaleKg, weightUnit, 3)} on {selectedRow.lotCode}
+                    Partial Weighing Split: {formatWeight(netScaleKg, weightUnit, 3)} weighed
                   </div>
                   <p className="text-slate-700">
-                    Remaining {formatWeight(selectedRow.allocatedKg - netScaleKg, weightUnit, 3)} will be transferred to
-                    another Released FEFO lot:
+                    Remaining {formatWeight(selectedRow.allocatedKg - netScaleKg, weightUnit, 3)} will stay in the queue for your next weigh-out.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={nextLotId}
-                      onChange={(e) => setNextLotId(e.target.value)}
-                      className="touch-key flex-1 min-w-[220px] px-3 py-2 bg-white border border-slate-300 rounded text-slate-900 font-mono"
-                    >
-                      <option value="">Auto-select next FEFO Released lot (or split bag)</option>
-                      {otherReleasedLots.map((l) => (
-                        <option key={l.id} value={l.id}>
-                          {l.lotCode} (Free {formatWeight(l.qtyAvailableKg - l.qtyReservedKg, weightUnit, 2)} · exp {l.expiryDate})
-                        </option>
-                      ))}
-                    </select>
                     <button
                       type="button"
                       disabled={saving}
@@ -3233,7 +3229,9 @@ export function WeighingTerminal({
               const rowTotalPacks = rowConfirmedPacks + (rowPackBreakdown?.fullPacks ?? 0);
               const lotSummary =
                 card.distinctLots.length > 1
-                  ? `${card.distinctLots[0]} (+${card.distinctLots.length - 1} lot${card.distinctLots.length - 1 === 1 ? '' : 's'})`
+                  ? `${card.distinctLots[0]} (+${card.distinctLots.length - 1} more)`
+                  : row.lotCode === 'OPEN-STOCK'
+                  ? row.stage
                   : row.lotCode;
               const packUnitLabel =
                 rowPackBreakdown?.unitLabel ?? rowMat?.packingUnit ?? 'Bag';

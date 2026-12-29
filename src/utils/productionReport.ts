@@ -639,8 +639,7 @@ export function buildProductionReportCsv(
     `Rejected / Direct Scrap (${u})`,
     `Total Wastage (${u})`,
     `Dosing Variance (${u})`,
-    'Yield / Waste %',
-    'Estimated Waste Cost (USD)'
+    'Yield / Waste %'
   ];
 
   const rows: (string | number)[][] = [];
@@ -660,8 +659,7 @@ export function buildProductionReportCsv(
     uVal(report.summary.totalDosingVarianceKg),
     report.summary.overallYieldPct !== null
       ? `${report.summary.overallYieldPct.toFixed(2)}% yield`
-      : '—',
-    report.summary.totalWastageCost.toFixed(2)
+      : '—'
   ]);
 
   for (const fp of report.finishedProducts) {
@@ -678,8 +676,7 @@ export function buildProductionReportCsv(
       uVal(fp.rejectedOutputKg),
       uVal(fp.totalWastageKg),
       uVal(fp.overdoseVarianceKg),
-      fp.yieldRecoveryPct !== null ? `${fp.yieldRecoveryPct.toFixed(2)}%` : 'In Progress',
-      fp.wastageCost.toFixed(2)
+      fp.yieldRecoveryPct !== null ? `${fp.yieldRecoveryPct.toFixed(2)}%` : 'In Progress'
     ]);
   }
 
@@ -697,8 +694,7 @@ export function buildProductionReportCsv(
       uVal(rm.directScrapKg),
       uVal(rm.totalWastageKg),
       uVal(rm.dosingVarianceKg),
-      rm.wastagePct !== null ? `${rm.wastagePct.toFixed(2)}% waste` : '—',
-      rm.wastageCost.toFixed(2)
+      rm.wastagePct !== null ? `${rm.wastagePct.toFixed(2)}% waste` : '—'
     ]);
   }
 
@@ -716,8 +712,7 @@ export function buildProductionReportCsv(
       uVal(b.rejectedOutputKg),
       uVal(b.totalWastageKg),
       uVal(b.overdoseVarianceKg),
-      b.yieldRecoveryPct !== null ? `${b.yieldRecoveryPct.toFixed(2)}%` : 'In Progress',
-      b.wastageCost.toFixed(2)
+      b.yieldRecoveryPct !== null ? `${b.yieldRecoveryPct.toFixed(2)}%` : 'In Progress'
     ]);
   }
 

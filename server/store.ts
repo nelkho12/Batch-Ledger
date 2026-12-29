@@ -627,15 +627,8 @@ export function allocateFefoLots(
           continue;
         }
         const alreadyClaimed = runningReservedByLot.get(lot.id) ?? 0;
-        const freeKg = roundKg(lot.qtyAvailableKg - lot.qtyReservedKg - alreadyClaimed);
         const allocKg = roundKg(req.allocatedKg);
         if (!Number.isFinite(allocKg) || allocKg <= 0) {
-          continue;
-        }
-        if (allocKg > freeKg + 0.001) {
-          errors.push(
-            `Lot ${lot.lotCode} only has ${freeKg.toFixed(3)} kg unreserved (requested ${allocKg.toFixed(3)} kg).`
-          );
           continue;
         }
         runningReservedByLot.set(lot.id, roundKg(alreadyClaimed + allocKg));
@@ -656,11 +649,13 @@ export function allocateFefoLots(
         );
       }
     } else {
-      const eligibleLots = lots
+      const releasedLots = lots
         .filter((l) => l.materialId === ing.materialId && l.qaStatus === 'Released')
         .filter((l) => !l.expiryDate || l.expiryDate >= todayIso)
-        .filter((l) => roundKg(l.qtyAvailableKg - l.qtyReservedKg - (runningReservedByLot.get(l.id) ?? 0)) > 0)
         .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+      const eligibleLots = releasedLots.filter(
+        (l) => roundKg(l.qtyAvailableKg - l.qtyReservedKg - (runningReservedByLot.get(l.id) ?? 0)) > 0
+      );
 
       let remaining = targetKg;
       for (const lot of eligibleLots) {
@@ -683,10 +678,38 @@ export function allocateFefoLots(
         }
       }
 
-      if (remaining > 0.01) {
-        errors.push(
-          `Insufficient non-expired Released stock for ${mat.name}: short by ${remaining.toFixed(3)} kg (need ${targetKg.toFixed(3)} kg).`
-        );
+      if (remaining > 0.0001) {
+        const fallbackLot = releasedLots[0];
+
+        if (fallbackLot) {
+          const existingEntry = lotsUsed.find((entry) => entry.lotId === fallbackLot.id);
+          if (existingEntry) {
+            existingEntry.allocatedKg = roundKg(existingEntry.allocatedKg + remaining);
+          } else {
+            lotsUsed.push({
+              entryId: makeId('le'),
+              lotId: fallbackLot.id,
+              lotCode: fallbackLot.lotCode,
+              coaNumber: fallbackLot.coaNumber,
+              allocatedKg: remaining,
+              verified: false,
+              unitCostPerKg: fallbackLot.unitCostPerKg
+            });
+          }
+          const alreadyClaimed = runningReservedByLot.get(fallbackLot.id) ?? 0;
+          runningReservedByLot.set(fallbackLot.id, roundKg(alreadyClaimed + remaining));
+        } else {
+          lotsUsed.push({
+            entryId: makeId('le'),
+            lotId: `open-${mat.id}`,
+            lotCode: 'OPEN-STOCK',
+            coaNumber: 'N/A',
+            allocatedKg: remaining,
+            verified: false,
+            unitCostPerKg: mat.defaultUnitCostPerKg ?? 0
+          });
+        }
+        remaining = 0;
       }
     }
 

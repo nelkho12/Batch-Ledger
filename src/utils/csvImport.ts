@@ -1,8 +1,11 @@
 import type {
   Allergen,
   GhsHazard,
+  IngredientStage,
   MaterialCategory,
   QaStatus,
+  RawMaterial,
+  RecipeIngredient,
   StorageRequirement,
   WeightDisplayUnit
 } from '../types';
@@ -530,3 +533,318 @@ export function parseJobOrdersCsv(
 
   return { records, errors, totalRows: rows.length };
 }
+
+const VALID_STAGES: IngredientStage[] = ['Dry Blend', 'Wet Emulsion', 'Finish & Inclusion'];
+const MAX_RECIPE_CSV_ROWS = 200;
+
+export interface ParsedRecipeIngredientRow {
+  lineNum: number;
+  rawMaterialRef: string;
+  matchedSku: string;
+  matchedName: string;
+  stage: IngredientStage;
+  percentage: number;
+  tolerancePct: number;
+  weightKg?: number;
+}
+
+export interface RecipeIngredientsCsvParseResult {
+  ingredients: RecipeIngredient[];
+  rows: ParsedRecipeIngredientRow[];
+  errors: string[];
+  totalRows: number;
+  totalPct: number;
+  totalWeightKg?: number;
+  derivedFromWeight: boolean;
+}
+
+function matchStage(raw: string): IngredientStage {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return 'Dry Blend';
+  const exact = VALID_STAGES.find((s) => s.toLowerCase() === cleaned);
+  if (exact) return exact;
+  if (cleaned.includes('wet') || cleaned.includes('emulsion') || cleaned.includes('liquid')) {
+    return 'Wet Emulsion';
+  }
+  if (cleaned.includes('finish') || cleaned.includes('inclusion') || cleaned.includes('coating') || cleaned.includes('topping')) {
+    return 'Finish & Inclusion';
+  }
+  return 'Dry Blend';
+}
+
+function findMaterialMatch(
+  skuRef: string,
+  nameRef: string,
+  materials: RawMaterial[]
+): RawMaterial | undefined {
+  const normSku = skuRef.trim().toLowerCase();
+  const normName = nameRef.trim().toLowerCase();
+
+  if (normSku) {
+    const bySku = materials.find((m) => m.sku.trim().toLowerCase() === normSku);
+    if (bySku) return bySku;
+    const byNameFallback = materials.find((m) => m.name.trim().toLowerCase() === normSku);
+    if (byNameFallback) return byNameFallback;
+  }
+
+  if (normName) {
+    const byName = materials.find((m) => m.name.trim().toLowerCase() === normName);
+    if (byName) return byName;
+    const bySkuFallback = materials.find((m) => m.sku.trim().toLowerCase() === normName);
+    if (bySkuFallback) return bySkuFallback;
+  }
+
+  return undefined;
+}
+
+function parseNumericCell(raw: string): number {
+  const cleaned = String(raw ?? '')
+    .replace(/[±%,\s]/g, '')
+    .replace(/kg$|g$/i, '');
+  if (cleaned === '') return Number.NaN;
+  return Number(cleaned);
+}
+
+export function parseRecipeIngredientsCsv(
+  csvText: string,
+  materials: RawMaterial[],
+  weightUnit: WeightDisplayUnit = 'kg'
+): RecipeIngredientsCsvParseResult {
+  const { headers, rows } = parseCsvGrid(csvText);
+  if (headers.length === 0 || rows.length === 0) {
+    return {
+      ingredients: [],
+      rows: [],
+      errors: ['CSV file has no header or data rows.'],
+      totalRows: 0,
+      totalPct: 0,
+      derivedFromWeight: false
+    };
+  }
+
+  const skuCol = findColumnIndex(headers, [
+    'Material Code',
+    'Raw Material Code',
+    'SKU',
+    'Code',
+    'Material SKU',
+    'Item Code',
+    'materialId'
+  ]);
+  const nameCol = findColumnIndex(headers, [
+    'Material Name',
+    'Raw Material',
+    'Ingredient Name',
+    'Ingredient',
+    'Name',
+    'Description'
+  ]);
+  const stageCol = findColumnIndex(headers, ['Stage', 'Process Stage', 'Mixing Stage', 'Phase']);
+  const pctCol = findColumnIndex(headers, [
+    'Formula %',
+    'Formula Percentage',
+    'Percentage (%)',
+    'Percentage',
+    'Percent (%)',
+    'Percent',
+    'Ratio %',
+    'Ratio',
+    'Weight %',
+    'Wt %',
+    '%'
+  ]);
+  const weightCol = findColumnIndex(headers, [
+    'Weight (kg)',
+    'Weight (g)',
+    'Target Weight (kg)',
+    'Target Weight (g)',
+    'Qty (kg)',
+    'Qty (g)',
+    'Quantity (kg)',
+    'Quantity (g)',
+    'Amount (kg)',
+    'Amount (g)',
+    'Weight',
+    'Qty',
+    'Quantity',
+    'Amount'
+  ]);
+  const tolCol = findColumnIndex(headers, [
+    'Tolerance (%)',
+    'Tolerance ±%',
+    'Tol ±%',
+    'Tol (%)',
+    'Tol %',
+    'Tol',
+    'Tolerance',
+    'tolerancePct'
+  ]);
+
+  if (skuCol.index === -1 && nameCol.index === -1) {
+    return {
+      ingredients: [],
+      rows: [],
+      errors: ['CSV must include a "Material Code" (or "SKU") or "Material Name" (or "Ingredient") column.'],
+      totalRows: rows.length,
+      totalPct: 0,
+      derivedFromWeight: false
+    };
+  }
+
+  if (pctCol.index === -1 && weightCol.index === -1) {
+    return {
+      ingredients: [],
+      rows: [],
+      errors: ['CSV must include a "Formula %" (or "Percentage") column, or a "Weight (kg)" / "Weight (g)" column.'],
+      totalRows: rows.length,
+      totalPct: 0,
+      derivedFromWeight: false
+    };
+  }
+
+  const useWeightMode = pctCol.index === -1 && weightCol.index !== -1;
+  const weightIsGrams = useWeightMode ? headerImpliesGrams(weightCol.header, weightUnit) : false;
+
+  const limitedRows = rows.slice(0, MAX_RECIPE_CSV_ROWS);
+  const errors: string[] = [];
+  if (rows.length > MAX_RECIPE_CSV_ROWS) {
+    errors.push(`Only the first ${MAX_RECIPE_CSV_ROWS} rows were processed.`);
+  }
+
+  interface StagedEntry {
+    lineNum: number;
+    rawMaterialRef: string;
+    material: RawMaterial;
+    stage: IngredientStage;
+    rawPct: number;
+    weightKg?: number;
+    tolerancePct: number;
+  }
+
+  const staged: StagedEntry[] = [];
+  let dataRowCount = 0;
+
+  limitedRows.forEach((row, idx) => {
+    const lineNum = idx + 2;
+    const skuRef = skuCol.index !== -1 ? (row[skuCol.index] ?? '').trim() : '';
+    const nameRef = nameCol.index !== -1 ? (row[nameCol.index] ?? '').trim() : '';
+    const combinedRef = skuRef || nameRef;
+
+    if (!combinedRef) {
+      return;
+    }
+
+    const material = findMaterialMatch(skuRef, nameRef, materials);
+    if (!material && /^totals?$/i.test(combinedRef)) {
+      return;
+    }
+
+    dataRowCount += 1;
+
+    if (!material) {
+      errors.push(
+        `Row ${lineNum}: Material "${skuRef && nameRef ? `${skuRef} (${nameRef})` : combinedRef}" not found in Inventory.`
+      );
+      return;
+    }
+
+    const stage = stageCol.index !== -1 ? matchStage(row[stageCol.index] ?? '') : 'Dry Blend';
+
+    let tolerancePct = material.defaultTolerancePct ?? 0.5;
+    if (tolCol.index !== -1 && (row[tolCol.index] ?? '').trim() !== '') {
+      const parsedTol = parseNumericCell(row[tolCol.index]);
+      if (Number.isFinite(parsedTol) && parsedTol > 0) {
+        tolerancePct = Math.round(Math.min(25, Math.max(0.01, parsedTol)) * 100) / 100;
+      }
+    }
+
+    if (useWeightMode) {
+      const rawWeight = parseNumericCell(row[weightCol.index] ?? '');
+      if (!Number.isFinite(rawWeight) || rawWeight <= 0) {
+        errors.push(`Row ${lineNum} (${material.sku}): Invalid weight "${row[weightCol.index] ?? ''}".`);
+        return;
+      }
+      const weightKg = weightIsGrams ? displayToKg(rawWeight, 'g') : rawWeight;
+      staged.push({
+        lineNum,
+        rawMaterialRef: combinedRef,
+        material,
+        stage,
+        rawPct: 0,
+        weightKg: Math.round(weightKg * 10000) / 10000,
+        tolerancePct
+      });
+    } else {
+      const rawPct = parseNumericCell(row[pctCol.index] ?? '');
+      if (!Number.isFinite(rawPct) || rawPct <= 0 || rawPct > 100) {
+        errors.push(`Row ${lineNum} (${material.sku}): Formula % must be between 0.01 and 100.`);
+        return;
+      }
+      staged.push({
+        lineNum,
+        rawMaterialRef: combinedRef,
+        material,
+        stage,
+        rawPct: Math.round(rawPct * 100) / 100,
+        tolerancePct
+      });
+    }
+  });
+
+  if (dataRowCount === 0 && errors.length === 0) {
+    errors.push('No ingredient rows found in CSV.');
+  }
+
+  let totalWeightKg: number | undefined;
+  if (useWeightMode && staged.length > 0) {
+    totalWeightKg = staged.reduce((sum, entry) => sum + (entry.weightKg ?? 0), 0);
+    totalWeightKg = Math.round(totalWeightKg * 1000) / 1000;
+    if (totalWeightKg > 0) {
+      let runningPct = 0;
+      let maxIdx = 0;
+      staged.forEach((entry, idx) => {
+        const pct = Math.round((((entry.weightKg ?? 0) / totalWeightKg!) * 100) * 100) / 100;
+        entry.rawPct = pct;
+        runningPct += pct;
+        if ((entry.weightKg ?? 0) > (staged[maxIdx].weightKg ?? 0)) {
+          maxIdx = idx;
+        }
+      });
+      const drift = Math.round((100 - runningPct) * 100) / 100;
+      if (Math.abs(drift) > 0 && Math.abs(drift) <= 0.1) {
+        staged[maxIdx].rawPct = Math.round((staged[maxIdx].rawPct + drift) * 100) / 100;
+      }
+    }
+  }
+
+  const parsedRows: ParsedRecipeIngredientRow[] = staged.map((entry) => ({
+    lineNum: entry.lineNum,
+    rawMaterialRef: entry.rawMaterialRef,
+    matchedSku: entry.material.sku,
+    matchedName: entry.material.name,
+    stage: entry.stage,
+    percentage: entry.rawPct,
+    tolerancePct: entry.tolerancePct,
+    weightKg: entry.weightKg
+  }));
+
+  const ingredients: RecipeIngredient[] = staged.map((entry) => ({
+    materialId: entry.material.id,
+    percentage: entry.rawPct,
+    tolerancePct: entry.tolerancePct,
+    stage: entry.stage
+  }));
+
+  const totalPct = Math.round(ingredients.reduce((sum, ing) => sum + ing.percentage, 0) * 100) / 100;
+
+  return {
+    ingredients,
+    rows: parsedRows,
+    errors,
+    totalRows: dataRowCount,
+    totalPct,
+    totalWeightKg,
+    derivedFromWeight: useWeightMode
+  };
+}
+
