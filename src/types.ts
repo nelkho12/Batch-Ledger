@@ -291,7 +291,8 @@ export type AuditCategory =
   | 'QA Disposition'
   | 'Recipe Governance'
   | 'Data Exchange'
-  | 'Production Step';
+  | 'Production Step'
+  | 'PLC';
 
 export interface AuditTrailEntry {
   id: string;
@@ -456,6 +457,8 @@ export interface LotAllocationEntry {
   preWeighed?: boolean;
   operatorNotes?: string;
   unitCostPerKg: number;
+  entryMethod?: 'scale' | 'manual' | 'PLC';
+  simulatedPlc?: boolean;
 }
 
 export interface BatchIngredientAllocation {
@@ -657,6 +660,148 @@ export interface PaginationMeta {
   nextCursor: string | null;
 }
 
+export type PlcJobStatus =
+  | 'Queued'
+  | 'Sent'
+  | 'Accepted'
+  | 'Rejected'
+  | 'Weighed'
+  | 'Failed'
+  | 'Cancelled';
+
+export type PlcSimulationScenario =
+  | 'normal'
+  | 'out_of_tolerance'
+  | 'rejected'
+  | 'duplicate';
+
+export interface PlcConfigRecord {
+  id: string;
+  enabled: boolean;
+  stationName: string;
+  pairingKeyHash?: string;
+  pairingKeyPrefix?: string;
+  pairingKeyCreatedAt?: string;
+  simulatePlc: boolean;
+  bridgeVersion?: string;
+  plcConnected: boolean;
+  lastHeartbeatAt?: string;
+  lastRecordReceivedAt?: string;
+  nextJobNumber: number;
+  nextBatchNumber: number;
+  updatedBy?: string;
+  updatedAtIso?: string;
+}
+
+export interface PlcConfigPublic {
+  id: string;
+  enabled: boolean;
+  stationName: string;
+  hasPairingKey: boolean;
+  pairingKeyPrefix?: string;
+  pairingKeyCreatedAt?: string;
+  simulatePlc: boolean;
+  bridgeVersion?: string;
+  plcConnected: boolean;
+  lastHeartbeatAt?: string;
+  lastRecordReceivedAt?: string;
+  nextJobNumber: number;
+  nextBatchNumber: number;
+  updatedBy?: string;
+  updatedAtIso?: string;
+  online: boolean;
+  locked: boolean;
+}
+
+export interface PlcMaterialCode {
+  id: string;
+  materialId: string;
+  plcCode: number;
+}
+
+export interface PlcBatchLink {
+  id: string;
+  batchId: string;
+  plcBatchNumber: number;
+  plcPaused: boolean;
+  pauseReason?: string;
+  pauseBy?: string;
+  pauseAt?: string;
+  pausedJobNumber?: number;
+  hasSimulatedWeight: boolean;
+  simulatedAt?: string;
+}
+
+export interface PlcJob {
+  id: string;
+  jobNumber: number;
+  batchNumber: number;
+  lineNumber: number;
+  materialCode: number;
+  targetGrams: number;
+  toleranceGrams: number;
+  batchId: string;
+  batchCode: string;
+  materialId: string;
+  materialName: string;
+  sku: string;
+  lotId: string;
+  lotCode: string;
+  entryId: string;
+  stationName: string;
+  status: PlcJobStatus;
+  actualGrams?: number;
+  alarmCode?: number;
+  errorReason?: string;
+  simulated: boolean;
+  retryOfJobNumber?: number;
+  sentAt?: string;
+  acceptedAt?: string;
+  completedAt?: string;
+  createdBy: string;
+  createdAtIso: string;
+}
+
+export interface PlcRecord {
+  id: string;
+  recordKey: string;
+  recordNumber: number;
+  plcSessionId: string;
+  jobNumber: number;
+  batchNumber: number;
+  lineNumber: number;
+  materialCode: number;
+  actualGrams: number;
+  alarmCode: number;
+  recordTime: string;
+  rawPayload: Record<string, unknown>;
+  matchStatus: 'Matched' | 'Failed' | 'Duplicate';
+  failureReason?: string;
+  simulated: boolean;
+  processedAtIso: string;
+}
+
+export interface PlcLineEligibility {
+  entryId: string;
+  materialId: string;
+  materialName: string;
+  sku: string;
+  lotId: string;
+  lotCode: string;
+  targetKg: number;
+  targetGrams: number;
+  toleranceGrams: number;
+  lineNumber: number;
+  materialCode: number | null;
+  verified: boolean;
+  entryMethod?: 'scale' | 'manual' | 'PLC';
+  simulatedPlc?: boolean;
+  eligible: boolean;
+  reasons: string[];
+  activeJob?: PlcJob | null;
+  latestJob?: PlcJob | null;
+}
+
 export interface ManufacturingDatabase {
   materials: RawMaterial[];
   lots: InventoryLot[];
@@ -670,6 +815,11 @@ export interface ManufacturingDatabase {
   auditTrail: AuditTrailEntry[];
   systemSettings?: SystemSettings;
   authSetupComplete?: boolean;
+  plcConfigs?: PlcConfigRecord[];
+  plcMaterialCodes?: PlcMaterialCode[];
+  plcBatchLinks?: PlcBatchLink[];
+  plcJobs?: PlcJob[];
+  plcRecords?: PlcRecord[];
   pagination?: {
     lots: PaginationMeta;
     jobOrders: PaginationMeta;

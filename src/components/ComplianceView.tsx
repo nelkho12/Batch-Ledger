@@ -560,6 +560,18 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
             </div>
           </div>
 
+          {selectedBatch.allocations.some((a) =>
+            a.lotsUsed.some((l) => l.simulatedPlc)
+          ) ||
+            db.plcBatchLinks?.some(
+              (l) => l.batchId === selectedBatch.id && l.hasSimulatedWeight
+            ) ? (
+            <div className="p-3 border border-amber-400 bg-amber-50 text-xs text-amber-950 rounded font-medium">
+              <strong>SIMULATED PLC WEIGHTS PRESENT:</strong> One or more weights in this batch
+              were recorded in Simulate PLC mode. QA release of this batch is blocked.
+            </div>
+          ) : null}
+
           <div className="space-y-3">
             <h2 className="text-sm font-semibold text-slate-900">
               1. Raw Material Lot Traceability &amp; Weigh-Out Log
@@ -594,6 +606,16 @@ export function ComplianceView({ db, activeUser, initialBatchId, onRefresh }: Co
                         {lotEntry.preWeighed && (
                           <div className="text-[10px] font-semibold text-emerald-700">
                             PRE-WEIGHED BAG
+                          </div>
+                        )}
+                        {lotEntry.entryMethod === 'PLC' && (
+                          <div className="text-[10px] font-semibold text-[#0047B3]">
+                            PLC
+                          </div>
+                        )}
+                        {lotEntry.simulatedPlc && (
+                          <div className="inline-block mt-0.5 text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded">
+                            SIMULATED
                           </div>
                         )}
                       </td>

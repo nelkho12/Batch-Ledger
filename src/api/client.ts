@@ -7,6 +7,13 @@ import type {
   JobOrderStatus,
   ManufacturingDatabase,
   PermissionKey,
+  PlcBatchLink,
+  PlcConfigPublic,
+  PlcJob,
+  PlcLineEligibility,
+  PlcMaterialCode,
+  PlcRecord,
+  PlcSimulationScenario,
   ProductionEventLog,
   QaStatus,
   RawMaterial,
@@ -806,6 +813,110 @@ export const api = {
     operator: string;
   }) =>
     requestJson<{ importedCount: number; skippedCount?: number; errors?: string[] }>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    }),
+
+  // --- Keyence PLC Bridge ---
+  getPlcIndicator: () =>
+    requestJson<{
+      enabled: boolean;
+      online: boolean;
+      stationName: string;
+      simulated: boolean;
+    }>('/api/plc/indicator'),
+
+  getPlcStatus: () =>
+    requestJson<{
+      config: PlcConfigPublic;
+      materialCodes: PlcMaterialCode[];
+      jobs: PlcJob[];
+      failedRecords: PlcRecord[];
+      recentRecords: PlcRecord[];
+      pastStations: string[];
+      batchLinks: PlcBatchLink[];
+    }>('/api/plc/status'),
+
+  createPlcPairingKey: () =>
+    requestJson<{ pairingKey: string; config: PlcConfigPublic }>('/api/plc/pairing-key', {
+      method: 'POST'
+    }),
+
+  cancelPlcPairingKey: () =>
+    requestJson<{ config: PlcConfigPublic }>('/api/plc/pairing-key', {
+      method: 'DELETE'
+    }),
+
+  updatePlcSettings: (data: {
+    enabled?: boolean;
+    stationName?: string;
+    simulatePlc?: boolean;
+  }) =>
+    requestJson<{ config: PlcConfigPublic }>('/api/plc/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    }),
+
+  savePlcMaterialCodes: (
+    codes: Array<{ materialId: string; plcCode: number | string | null | '' }>
+  ) =>
+    requestJson<{ materialCodes: PlcMaterialCode[] }>('/api/plc/material-codes', {
+      method: 'PUT',
+      body: JSON.stringify({ codes })
+    }),
+
+  retryPlcJob: (jobNumber: number) =>
+    requestJson<{ job: PlcJob }>(`/api/plc/jobs/${jobNumber}/retry`, {
+      method: 'POST'
+    }),
+
+  cancelPlcJob: (jobNumber: number) =>
+    requestJson<{ job: PlcJob }>(`/api/plc/jobs/${jobNumber}/cancel`, {
+      method: 'POST'
+    }),
+
+  runPlcSimulation: (scenario: PlcSimulationScenario) =>
+    requestJson<{
+      scenario: PlcSimulationScenario;
+      job?: PlcJob;
+      record?: PlcRecord;
+      pausedBatch?: boolean;
+      message?: string;
+    }>('/api/plc/simulate/run', {
+      method: 'POST',
+      body: JSON.stringify({ scenario })
+    }),
+
+  getBatchPlcState: (batchId: string) =>
+    requestJson<{
+      enabled: boolean;
+      online: boolean;
+      stationName: string;
+      simulatedMode: boolean;
+      canSend: boolean;
+      cannotSendReason: string | null;
+      batchLink: PlcBatchLink | null;
+      hasActiveJobs: boolean;
+      hasSimulatedWeight: boolean;
+      lines: PlcLineEligibility[];
+      jobs: PlcJob[];
+    }>(`/api/batches/${batchId}/plc`),
+
+  sendBatchToPlc: (batchId: string) =>
+    requestJson<{
+      createdJobs: PlcJob[];
+      skippedLines: Array<{
+        entryId: string;
+        materialName: string;
+        lotCode: string;
+        reasons: string[];
+      }>;
+    }>(`/api/batches/${batchId}/plc/send`, {
+      method: 'POST'
+    }),
+
+  resumeBatchPlcDeviation: (batchId: string, data: { pin: string; reason: string }) =>
+    requestJson<{ batchLink: PlcBatchLink }>(`/api/batches/${batchId}/plc/resume-deviation`, {
       method: 'POST',
       body: JSON.stringify(data)
     })

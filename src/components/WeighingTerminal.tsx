@@ -51,6 +51,7 @@ import {
 } from '../utils/calculations';
 import { hasPermission } from '../utils/permissions';
 import { GhsDiamondIcon, type PrintableLabelData } from './LabelPrintModal';
+import { PlcBatchPanel } from './PlcBatchPanel';
 import { RadialTargetGauge } from './RadialTargetGauge';
 import { DEFAULT_FALLBACK_SCALE, RadialCapacityGauge } from './ScaleWeightIndicator';
 
@@ -1939,6 +1940,13 @@ export function WeighingTerminal({
               )}
             </div>
           </div>
+
+          <PlcBatchPanel
+            batchId={targetBatch?.id ?? null}
+            canWeigh={canWeigh}
+            canOverdoseRecalc={canOverdoseRecalc}
+            onChanged={onRefresh}
+          />
 
           {/* Direct 1-Tap Scale Selector Strip */}
           {showScaleSelector && (

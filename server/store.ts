@@ -191,6 +191,26 @@ export function loadDatabase(): ManufacturingDatabase {
     parsed.jobOrders = seed.jobOrders;
     changed = true;
   }
+  if (!Array.isArray(parsed.plcConfigs)) {
+    parsed.plcConfigs = [];
+    changed = true;
+  }
+  if (!Array.isArray(parsed.plcMaterialCodes)) {
+    parsed.plcMaterialCodes = [];
+    changed = true;
+  }
+  if (!Array.isArray(parsed.plcBatchLinks)) {
+    parsed.plcBatchLinks = [];
+    changed = true;
+  }
+  if (!Array.isArray(parsed.plcJobs)) {
+    parsed.plcJobs = [];
+    changed = true;
+  }
+  if (!Array.isArray(parsed.plcRecords)) {
+    parsed.plcRecords = [];
+    changed = true;
+  }
   if (!Array.isArray(parsed.scales)) {
     parsed.scales = seed.scales;
     changed = true;

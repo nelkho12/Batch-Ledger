@@ -5,6 +5,7 @@ import {
   Boxes,
   ClipboardList,
   Cloud,
+  Cpu,
   FileCheck2,
   FlaskConical,
   Gauge,
@@ -34,6 +35,7 @@ import { ComplianceView } from './components/ComplianceView';
 import { InventoryView } from './components/InventoryView';
 import { JobOrdersView } from './components/JobOrdersView';
 import { OverviewView } from './components/OverviewView';
+import { PlcBridgeView } from './components/PlcBridgeView';
 import { ProductionReportView } from './components/ProductionReportView';
 import { RecipesView } from './components/RecipesView';
 import { ScalesView } from './components/ScalesView';
@@ -68,6 +70,7 @@ type WorkspaceTab =
   | 'recipes'
   | 'inventory'
   | 'scales'
+  | 'plcBridge'
   | 'compliance'
   | 'reports'
   | 'settings';
@@ -88,7 +91,8 @@ const PC_SIDEBAR_GROUPS: {
     label: 'Materials & Weighing Hardware',
     items: [
       { id: 'inventory', icon: Boxes, labelKey: 'inventory' },
-      { id: 'scales', icon: Gauge, labelKey: 'scales' }
+      { id: 'scales', icon: Gauge, labelKey: 'scales' },
+      { id: 'plcBridge', icon: Cpu, labelKey: 'plcBridge' }
     ]
   },
   {
@@ -200,6 +204,29 @@ export default function App() {
       setLoading(false);
     }
   }, []);
+
+  const refreshStateSilently = useCallback(async () => {
+    try {
+      const data = await api.getState();
+      setDb(data);
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
+  // Poll silently every 5 seconds while any batch has a Queued, Sent, or Accepted PLC job
+  const hasActivePlcJobs = Boolean(
+    db?.plcJobs?.some(
+      (j) => j.status === 'Queued' || j.status === 'Sent' || j.status === 'Accepted'
+    )
+  );
+  useEffect(() => {
+    if (!activeUser || !hasActivePlcJobs) return;
+    const timer = window.setInterval(() => {
+      void refreshStateSilently();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [activeUser, hasActivePlcJobs, refreshStateSilently]);
 
   const handleLockTerminal = useCallback(
     async (preselectBadge?: string) => {
@@ -668,7 +695,12 @@ export default function App() {
                   <div className="px-2 text-[11px] font-semibold text-slate-500">
                     {group.label}
                   </div>
-                  {group.items.map((item) => {
+                  {group.items
+                    .filter(
+                      (item) =>
+                        item.id !== 'plcBridge' || hasPermission(activeUser, 'action:scaleConfig')
+                    )
+                    .map((item) => {
                     const Icon = item.icon;
                     const active = activeTab === item.id;
                     return (
@@ -926,7 +958,12 @@ export default function App() {
                     <div className="px-2 text-[11px] font-semibold text-slate-500">
                       {group.label}
                     </div>
-                    {group.items.map((item) => {
+                    {group.items
+                      .filter(
+                        (item) =>
+                          item.id !== 'plcBridge' || hasPermission(activeUser, 'action:scaleConfig')
+                      )
+                      .map((item) => {
                       const Icon = item.icon;
                       const active = activeTab === item.id;
                       return (
@@ -1027,6 +1064,13 @@ export default function App() {
               )}
               {activeTab === 'scales' && (
                 <ScalesView db={db} activeUser={activeUser} onRefresh={loadState} />
+              )}
+              {activeTab === 'plcBridge' && hasPermission(activeUser, 'action:scaleConfig') && (
+                <PlcBridgeView
+                  db={db}
+                  activeUser={activeUser}
+                  onRefresh={refreshStateSilently}
+                />
               )}
               {activeTab === 'compliance' && (
                 <ComplianceView

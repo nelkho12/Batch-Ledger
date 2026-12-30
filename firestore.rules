@@ -573,6 +573,161 @@ service cloud.firestore {
         isOptionalBoundedString(data, 'secondSigner', 120);
     }
 
+    function isValidInt32(val) {
+      return val is int && val >= 0 && val <= 2147483647;
+    }
+
+    function isValidPlcConfig(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'enabled', 'stationName', 'simulatePlc',
+          'plcConnected', 'nextJobNumber', 'nextBatchNumber', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'enabled', 'stationName', 'pairingKeyHash',
+          'pairingKeyPrefix', 'pairingKeyCreatedAt', 'simulatePlc', 'bridgeVersion',
+          'plcConnected', 'lastHeartbeatAt', 'lastRecordReceivedAt',
+          'nextJobNumber', 'nextBatchNumber', 'updatedBy', 'updatedAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.enabled is bool &&
+        data.stationName is string && data.stationName.size() <= 120 &&
+        isOptionalBoundedString(data, 'pairingKeyHash', 300) &&
+        isOptionalBoundedString(data, 'pairingKeyPrefix', 32) &&
+        isOptionalBoundedString(data, 'pairingKeyCreatedAt', 40) &&
+        data.simulatePlc is bool &&
+        isOptionalBoundedString(data, 'bridgeVersion', 64) &&
+        data.plcConnected is bool &&
+        isOptionalBoundedString(data, 'lastHeartbeatAt', 40) &&
+        isOptionalBoundedString(data, 'lastRecordReceivedAt', 40) &&
+        isValidInt32(data.nextJobNumber) && data.nextJobNumber >= 1 &&
+        isValidInt32(data.nextBatchNumber) && data.nextBatchNumber >= 1 &&
+        isOptionalBoundedString(data, 'updatedBy', 120) &&
+        isOptionalBoundedString(data, 'updatedAtIso', 40);
+    }
+
+    function isValidPlcMaterialCode(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'materialId', 'plcCode', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'materialId', 'plcCode', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.materialId) &&
+        data.plcCode is int && data.plcCode >= 1 && data.plcCode <= 999999;
+    }
+
+    function isValidPlcBatchLink(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'batchId', 'plcBatchNumber', 'plcPaused',
+          'hasSimulatedWeight', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'batchId', 'plcBatchNumber', 'plcPaused',
+          'pauseReason', 'pauseBy', 'pauseAt', 'pausedJobNumber',
+          'hasSimulatedWeight', 'simulatedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.batchId) &&
+        isValidInt32(data.plcBatchNumber) && data.plcBatchNumber >= 1 &&
+        data.plcPaused is bool &&
+        isOptionalBoundedString(data, 'pauseReason', 400) &&
+        isOptionalBoundedString(data, 'pauseBy', 120) &&
+        isOptionalBoundedString(data, 'pauseAt', 40) &&
+        (!('pausedJobNumber' in data) || isValidInt32(data.pausedJobNumber)) &&
+        data.hasSimulatedWeight is bool &&
+        isOptionalBoundedString(data, 'simulatedAt', 40);
+    }
+
+    function isValidPlcJob(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'jobNumber', 'batchNumber', 'lineNumber',
+          'materialCode', 'targetGrams', 'toleranceGrams', 'batchId',
+          'batchCode', 'materialId', 'materialName', 'sku', 'lotId',
+          'lotCode', 'entryId', 'stationName', 'status', 'simulated',
+          'createdBy', 'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'jobNumber', 'batchNumber', 'lineNumber',
+          'materialCode', 'targetGrams', 'toleranceGrams', 'batchId',
+          'batchCode', 'materialId', 'materialName', 'sku', 'lotId',
+          'lotCode', 'entryId', 'stationName', 'status', 'actualGrams',
+          'alarmCode', 'errorReason', 'simulated', 'retryOfJobNumber',
+          'sentAt', 'acceptedAt', 'completedAt', 'createdBy', 'createdAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        isValidInt32(data.jobNumber) && data.jobNumber >= 1 &&
+        isValidInt32(data.batchNumber) && data.batchNumber >= 1 &&
+        isValidInt32(data.lineNumber) && data.lineNumber >= 1 &&
+        data.materialCode is int && data.materialCode >= 1 && data.materialCode <= 999999 &&
+        isValidInt32(data.targetGrams) && data.targetGrams >= 1 &&
+        isValidInt32(data.toleranceGrams) && data.toleranceGrams >= 0 &&
+        isValidId(data.batchId) &&
+        data.batchCode is string && data.batchCode.size() >= 1 && data.batchCode.size() <= 64 &&
+        isValidId(data.materialId) &&
+        data.materialName is string && data.materialName.size() <= 160 &&
+        data.sku is string && data.sku.size() <= 64 &&
+        isValidId(data.lotId) &&
+        data.lotCode is string && data.lotCode.size() <= 80 &&
+        data.entryId is string && data.entryId.size() >= 1 && data.entryId.size() <= 128 &&
+        data.stationName is string && data.stationName.size() <= 120 &&
+        data.status in ['Queued', 'Sent', 'Accepted', 'Rejected', 'Weighed', 'Failed', 'Cancelled'] &&
+        (!('actualGrams' in data) || isValidInt32(data.actualGrams)) &&
+        (!('alarmCode' in data) || isValidInt32(data.alarmCode)) &&
+        isOptionalBoundedString(data, 'errorReason', 400) &&
+        data.simulated is bool &&
+        (!('retryOfJobNumber' in data) || isValidInt32(data.retryOfJobNumber)) &&
+        isOptionalBoundedString(data, 'sentAt', 40) &&
+        isOptionalBoundedString(data, 'acceptedAt', 40) &&
+        isOptionalBoundedString(data, 'completedAt', 40) &&
+        data.createdBy is string && data.createdBy.size() <= 120 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 40;
+    }
+
+    function isValidPlcRecord(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'recordKey', 'recordNumber', 'plcSessionId',
+          'jobNumber', 'batchNumber', 'lineNumber', 'materialCode',
+          'actualGrams', 'alarmCode', 'recordTime', 'rawPayload',
+          'matchStatus', 'simulated', 'processedAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'recordKey', 'recordNumber', 'plcSessionId',
+          'jobNumber', 'batchNumber', 'lineNumber', 'materialCode',
+          'actualGrams', 'alarmCode', 'recordTime', 'rawPayload',
+          'matchStatus', 'failureReason', 'simulated', 'processedAtIso',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.recordKey is string && data.recordKey.size() >= 1 && data.recordKey.size() <= 200 &&
+        isValidInt32(data.recordNumber) &&
+        data.plcSessionId is string && data.plcSessionId.size() >= 1 && data.plcSessionId.size() <= 128 &&
+        isValidInt32(data.jobNumber) &&
+        isValidInt32(data.batchNumber) &&
+        isValidInt32(data.lineNumber) &&
+        isValidInt32(data.materialCode) &&
+        data.actualGrams is int && data.actualGrams >= -2147483648 && data.actualGrams <= 2147483647 &&
+        isValidInt32(data.alarmCode) &&
+        data.recordTime is string && data.recordTime.size() <= 64 &&
+        data.rawPayload is map && data.rawPayload.size() <= 40 &&
+        data.matchStatus in ['Matched', 'Failed', 'Duplicate'] &&
+        isOptionalBoundedString(data, 'failureReason', 400) &&
+        data.simulated is bool &&
+        data.processedAtIso is string && data.processedAtIso.size() <= 40;
+    }
+
     // --- Owner-Isolated Plant Collection Match Blocks ---
 
     match /plants/{plantId} {
@@ -851,6 +1006,117 @@ service cloud.firestore {
         allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(auditId) &&
           isValidAuditTrailEntry(incoming()) &&
           incoming().id == auditId &&
+          validCreateTimestamps(incoming());
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /plcConfigs/{configId} {
+        allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(configId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(configId) &&
+          isValidPlcConfig(incoming()) &&
+          incoming().id == configId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(configId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidPlcConfig(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().nextJobNumber >= existing().nextJobNumber &&
+          incoming().nextBatchNumber >= existing().nextBatchNumber &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'enabled', 'stationName', 'pairingKeyHash', 'pairingKeyPrefix',
+            'pairingKeyCreatedAt', 'simulatePlc', 'bridgeVersion', 'plcConnected',
+            'lastHeartbeatAt', 'lastRecordReceivedAt', 'nextJobNumber',
+            'nextBatchNumber', 'updatedBy', 'updatedAtIso', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /plcMaterialCodes/{materialId} {
+        allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          isValidPlcMaterialCode(incoming()) &&
+          incoming().id == materialId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidPlcMaterialCode(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().materialId == existing().materialId &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['plcCode', 'updatedAt']);
+        allow delete: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(materialId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+
+      match /plcBatchLinks/{batchId} {
+        allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          isValidPlcBatchLink(incoming()) &&
+          incoming().id == batchId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(batchId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidPlcBatchLink(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().batchId == existing().batchId &&
+          incoming().plcBatchNumber == existing().plcBatchNumber &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'plcPaused', 'pauseReason', 'pauseBy', 'pauseAt', 'pausedJobNumber',
+            'hasSimulatedWeight', 'simulatedAt', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /plcJobs/{jobId} {
+        allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobId) &&
+          isValidPlcJob(incoming()) &&
+          incoming().id == jobId &&
+          validCreateTimestamps(incoming());
+        allow update: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(jobId) &&
+          existing().ownerUid == request.auth.uid &&
+          isValidPlcJob(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().jobNumber == existing().jobNumber &&
+          incoming().batchNumber == existing().batchNumber &&
+          incoming().lineNumber == existing().lineNumber &&
+          incoming().materialCode == existing().materialCode &&
+          incoming().targetGrams == existing().targetGrams &&
+          incoming().toleranceGrams == existing().toleranceGrams &&
+          incoming().batchId == existing().batchId &&
+          incoming().materialId == existing().materialId &&
+          incoming().lotId == existing().lotId &&
+          incoming().entryId == existing().entryId &&
+          validUpdateTimestamps(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'actualGrams', 'alarmCode', 'errorReason', 'simulated',
+            'sentAt', 'acceptedAt', 'completedAt', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /plcRecords/{recordId} {
+        allow get: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recordId) &&
+          (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if isOwnPlant(plantId) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwnPlant(plantId) && isValidId(plantId) && isValidId(recordId) &&
+          isValidPlcRecord(incoming()) &&
+          incoming().id == recordId &&
           validCreateTimestamps(incoming());
         allow update: if false;
         allow delete: if false;

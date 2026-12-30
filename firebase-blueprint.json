@@ -378,6 +378,132 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerUid", "timestamp", "category", "entityRef", "action", "details", "operator", "createdAt", "updatedAt"]
+    },
+    "PlcConfig": {
+      "title": "PlcConfig",
+      "description": "Keyence PLC Bridge settings, pairing key hash (never exposed to browser), heartbeat state, simulation flag, and monotonic 32-bit job/batch counters.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "pairingKeyHash": { "type": "string", "maxLength": 300 },
+        "pairingKeyPrefix": { "type": "string", "maxLength": 32 },
+        "pairingKeyCreatedAt": { "type": "string", "maxLength": 40 },
+        "simulatePlc": { "type": "boolean" },
+        "bridgeVersion": { "type": "string", "maxLength": 64 },
+        "plcConnected": { "type": "boolean" },
+        "lastHeartbeatAt": { "type": "string", "maxLength": 40 },
+        "lastRecordReceivedAt": { "type": "string", "maxLength": 40 },
+        "nextJobNumber": { "type": "integer" },
+        "nextBatchNumber": { "type": "integer" },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "enabled", "stationName", "simulatePlc", "plcConnected", "nextJobNumber", "nextBatchNumber", "createdAt", "updatedAt"]
+    },
+    "PlcMaterialCode": {
+      "title": "PlcMaterialCode",
+      "description": "Unique numeric PLC material code (1..999999) mapped to a raw material ID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "materialId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plcCode": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "materialId", "plcCode", "createdAt", "updatedAt"]
+    },
+    "PlcBatchLink": {
+      "title": "PlcBatchLink",
+      "description": "Batch-level PLC numeric ID mapping, deviation pause state, and simulated-weight flag.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plcBatchNumber": { "type": "integer" },
+        "plcPaused": { "type": "boolean" },
+        "pauseReason": { "type": "string", "maxLength": 400 },
+        "pauseBy": { "type": "string", "maxLength": 120 },
+        "pauseAt": { "type": "string", "maxLength": 40 },
+        "pausedJobNumber": { "type": "integer" },
+        "hasSimulatedWeight": { "type": "boolean" },
+        "simulatedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "batchId", "plcBatchNumber", "plcPaused", "hasSimulatedWeight", "createdAt", "updatedAt"]
+    },
+    "PlcJob": {
+      "title": "PlcJob",
+      "description": "PLC weighing job linking 32-bit job/batch/line/material codes to real BatchLedger IDs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobNumber": { "type": "integer" },
+        "batchNumber": { "type": "integer" },
+        "lineNumber": { "type": "integer" },
+        "materialCode": { "type": "integer" },
+        "targetGrams": { "type": "integer" },
+        "toleranceGrams": { "type": "integer" },
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batchCode": { "type": "string", "maxLength": 64 },
+        "materialId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "materialName": { "type": "string", "maxLength": 160 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "lotId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "lotCode": { "type": "string", "maxLength": 80 },
+        "entryId": { "type": "string", "maxLength": 128 },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Queued", "Sent", "Accepted", "Rejected", "Weighed", "Failed", "Cancelled"] },
+        "actualGrams": { "type": "integer" },
+        "alarmCode": { "type": "integer" },
+        "errorReason": { "type": "string", "maxLength": 400 },
+        "simulated": { "type": "boolean" },
+        "retryOfJobNumber": { "type": "integer" },
+        "sentAt": { "type": "string", "maxLength": 40 },
+        "acceptedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "jobNumber", "batchNumber", "lineNumber", "materialCode", "targetGrams", "toleranceGrams", "batchId", "batchCode", "materialId", "materialName", "sku", "lotId", "lotCode", "entryId", "stationName", "status", "simulated", "createdBy", "createdAtIso", "createdAt", "updatedAt"]
+    },
+    "PlcRecord": {
+      "title": "PlcRecord",
+      "description": "Immutable raw weighed record received from the Keyence PLC bridge, deduplicated by plcSessionId + recordNumber.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recordKey": { "type": "string", "maxLength": 200 },
+        "recordNumber": { "type": "integer" },
+        "plcSessionId": { "type": "string", "maxLength": 128 },
+        "jobNumber": { "type": "integer" },
+        "batchNumber": { "type": "integer" },
+        "lineNumber": { "type": "integer" },
+        "materialCode": { "type": "integer" },
+        "actualGrams": { "type": "integer" },
+        "alarmCode": { "type": "integer" },
+        "recordTime": { "type": "string", "maxLength": 64 },
+        "rawPayload": { "type": "object" },
+        "matchStatus": { "type": "string", "enum": ["Matched", "Failed", "Duplicate"] },
+        "failureReason": { "type": "string", "maxLength": 400 },
+        "simulated": { "type": "boolean" },
+        "processedAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "recordKey", "recordNumber", "plcSessionId", "jobNumber", "batchNumber", "lineNumber", "materialCode", "actualGrams", "alarmCode", "recordTime", "rawPayload", "matchStatus", "simulated", "processedAtIso", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -436,6 +562,26 @@
     "/plants/{plantId}/auditTrail/{auditId}": {
       "schema": { "$ref": "#/entities/AuditTrailEntry" },
       "description": "Immutable GMP audit trail entries."
+    },
+    "/plants/{plantId}/plcConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/PlcConfig" },
+      "description": "Owner-isolated PLC bridge settings and pairing key hash."
+    },
+    "/plants/{plantId}/plcMaterialCodes/{materialId}": {
+      "schema": { "$ref": "#/entities/PlcMaterialCode" },
+      "description": "Owner-isolated unique PLC numeric codes mapped to raw materials."
+    },
+    "/plants/{plantId}/plcBatchLinks/{batchId}": {
+      "schema": { "$ref": "#/entities/PlcBatchLink" },
+      "description": "Owner-isolated batch PLC numeric mapping, pause state, and simulated-weight flag."
+    },
+    "/plants/{plantId}/plcJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/PlcJob" },
+      "description": "Owner-isolated PLC weighing jobs queue and history."
+    },
+    "/plants/{plantId}/plcRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/PlcRecord" },
+      "description": "Immutable raw weighed records received from the PLC bridge."
     }
   }
 }

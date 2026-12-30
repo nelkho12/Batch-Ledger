@@ -54,7 +54,7 @@ function pruneTrackers(map: Map<string, FailureTracker>): void {
 }
 
 export function checkAuthRateLimit(
-  scope: 'login' | 'pin',
+  scope: 'login' | 'pin' | 'bridge',
   userKey: string,
   ip: string
 ): { allowed: true } | { allowed: false; retryAfterSec: number; error: string } {
@@ -82,7 +82,7 @@ export function checkAuthRateLimit(
 }
 
 export function recordAuthFailure(
-  scope: 'login' | 'pin',
+  scope: 'login' | 'pin' | 'bridge',
   userKey: string,
   ip: string
 ): { locked: boolean; attempts: number; retryAfterSec: number } {
@@ -115,7 +115,7 @@ export function recordAuthFailure(
   return { locked, attempts: uTracker.failures.length, retryAfterSec };
 }
 
-export function clearAuthFailures(scope: 'login' | 'pin', userKey: string, ip?: string): void {
+export function clearAuthFailures(scope: 'login' | 'pin' | 'bridge', userKey: string, ip?: string): void {
   if (ip !== undefined) {
     userFailures.delete(`${scope}:${userKey}|${ip}`);
     return;
@@ -349,9 +349,47 @@ export function sanitizeUser(user: WorkstationUser): WorkstationUser {
   };
 }
 
+export function generateBridgeKey(): { key: string; hash: string; prefix: string } {
+  const key = `blk_${crypto.randomBytes(32).toString('base64url')}`;
+  const hash = hashBridgeKey(key);
+  return {
+    key,
+    hash,
+    prefix: key.slice(0, 10)
+  };
+}
+
+export function hashBridgeKey(key: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(key, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+export function verifyBridgeKey(key: string | undefined, storedHash: string | undefined): boolean {
+  if (!key || !storedHash) return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const expected = Buffer.from(hexHash, 'hex');
+    const actual = crypto.scryptSync(key, salt, expected.length);
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeDatabase(db: ManufacturingDatabase): ManufacturingDatabase {
   return {
     ...db,
-    users: db.users.map(sanitizeUser)
+    users: db.users.map(sanitizeUser),
+    plcConfigs: Array.isArray(db.plcConfigs)
+      ? db.plcConfigs.map(({ pairingKeyHash: _omit, ...rest }) => {
+          void _omit;
+          return rest;
+        })
+      : undefined
   };
 }

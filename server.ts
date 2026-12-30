@@ -32,6 +32,7 @@ import {
   findLotByCodeInFirestore,
   FirebaseAuthError,
   flushDatabaseToFirestore,
+  getActiveFirebaseContext,
   runWithFirebaseContext,
   verifyFirebaseIdToken
 } from './server/firestoreSync.ts';
@@ -39,6 +40,7 @@ import {
   checkAuthRateLimit,
   clearAuthFailures,
   clearUserLockouts,
+  generateBridgeKey,
   hashPin,
   isEnvAdminConfigured,
   isSetupRequired,
@@ -48,11 +50,39 @@ import {
   sanitizeDatabase,
   sanitizeUser,
   signSessionToken,
+  verifyBridgeKey,
   verifyEnvAdminPasscode,
   verifyKeypadGrantToken,
   verifyPin,
   verifySessionToken
 } from './server/auth.ts';
+import {
+  ACTIVE_PLC_JOB_STATUSES,
+  allocateNextPlcJobNumber,
+  applyRecordedWeightToBatch,
+  batchHasSimulatedPlcWeight,
+  buildBatchPlcLines,
+  cancelQueuedJobsForBatch,
+  canTransitionPlcJobStatus,
+  ensureBatchPlcLink,
+  ensureLotEntryId,
+  ensurePlcCollections,
+  ensurePlcConfig,
+  findActiveJobForLine,
+  getBatchActiveJobLineError,
+  getBatchPlcLink,
+  getBatchWholeLockPlcError,
+  getNextEligiblePlcJob,
+  hasActivePlcLock,
+  isPlcBridgeOnline,
+  PLC_MATERIAL_CODE_MAX,
+  PLC_MATERIAL_CODE_MIN,
+  processIncomingPlcRecord,
+  RETRYABLE_PLC_JOB_STATUSES,
+  toPlcConfigPublic,
+  validatePlcBatchCanSend
+} from './server/plc.ts';
+import type { PlcJob, PlcJobStatus, PlcSimulationScenario } from './src/types.ts';
 import {
   probeAndReadScale,
   sendScaleCommand,
@@ -2726,6 +2756,12 @@ app.post('/api/job-orders/:id/hold', requirePerm('action:jobHold'), asyncHandler
         batch.pausedBy = `${op} (Job Hold)`;
         affectedBatchIds.push(batch.id);
       }
+      cancelQueuedJobsForBatch(
+        db,
+        batch.id,
+        `Job order ${jo.jobNumber} placed On Hold: ${holdReason}`,
+        op
+      );
     }
 
     appendJobEvent(db, jo.id, {
@@ -3305,6 +3341,12 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), asyncHandler(as
     return;
   }
 
+  const plcLineErr = getBatchActiveJobLineError(db, batch.id, lotEntry.entryId);
+  if (plcLineErr) {
+    res.status(409).json({ error: plcLineErr });
+    return;
+  }
+
   const op = req.authUser!.name;
   const shouldVerify = body.verified ?? true;
   const requiresReweighPassword = !shouldVerify || lotEntry.verified;
@@ -3466,73 +3508,27 @@ app.patch('/api/batches/:id/weigh', requirePerm('action:weigh'), asyncHandler(as
     return;
   }
 
-  const wasAlreadyVerified = lotEntry.verified;
-  const previousKg = lotEntry.actualWeighedKg;
-
-  lotEntry.actualWeighedKg = actualKg;
-  lotEntry.verified = true;
-  lotEntry.verifiedAt = new Date().toISOString();
-  lotEntry.verifiedBy = op;
-  lotEntry.preWeighed = isPreWeighed;
-  if (body.operatorNotes !== undefined) {
-    lotEntry.operatorNotes = notesTrimmed || undefined;
-  }
-  if (!isPreWeighed && body.scaleId) {
-    lotEntry.scaleId = body.scaleId;
-  } else if (isFullPack) {
-    lotEntry.scaleId = 'FULL-PACK';
-  } else if (isPreWeighed) {
-    lotEntry.scaleId = 'PRE-WEIGHED-BAG';
-  }
-
-  const totalLots = batch.allocations.reduce((s, a) => s + a.lotsUsed.length, 0);
-  const verifiedLots = batch.allocations.reduce(
-    (s, a) => s + a.lotsUsed.filter((l) => l.verified).length,
-    0
-  );
-  const weighStep = batch.stepRecords.find((s) => s.phase === 'Ingredient Weighing');
-  if (weighStep) {
-    weighStep.actualObservation = `${verifiedLots} of ${totalLots} allocated lots weighed & verified${isOutOfTolerance ? ' (deviation recorded)' : ''}`;
-    weighStep.status = isOutOfTolerance
-      ? 'Deviation'
-      : verifiedLots === totalLots
-      ? 'Completed'
-      : 'In Progress';
-    weighStep.operator = op;
-    weighStep.recordedAt = new Date().toISOString();
-  }
-  batch.collationItems = buildCollationItems(batch, false);
-  batch.collationVerified =
-    batch.collationItems.length > 0 && batch.collationItems.every((c) => c.collated);
-
   const scaleLabel = isPreWeighed
     ? ' [Pre-Weighed Bag]'
     : scaleObj
     ? ` on ${scaleObj.name}`
     : ' [Manual Entry]';
-  const tolTag = isOutOfTolerance
-    ? ` [OUT OF TOLERANCE: ${varianceKg >= 0 ? '+' : ''}${varianceKg.toFixed(3)} kg vs ±${tolKg.toFixed(3)} kg]`
-    : '';
-  const noteLabel = lotEntry.operatorNotes ? ` — Note: "${lotEntry.operatorNotes}"` : '';
-  const reweighPrefix = wasAlreadyVerified
-    ? `Re-weighed (prev ${previousKg !== undefined ? previousKg.toFixed(3) : '—'} kg) -> `
-    : '';
 
-  appendJobEvent(db, batch.jobOrderId, {
-    batchNumber: batch.batchNumber,
-    phase: 'Ingredient Weighing',
-    action: `${wasAlreadyVerified ? 'Re-weighed' : isPreWeighed ? 'Verified Pre-Weighed Bag' : 'Weighed'} ${alloc.materialName} (${lotEntry.lotCode})${isOutOfTolerance ? ' [Deviation]' : ''}`,
-    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> ${actualKg.toFixed(3)} kg${scaleLabel}${tolTag} (${verifiedLots}/${totalLots} verified)${authorizerLabel}.${noteLabel}`,
-    operator: op,
-    status: isOutOfTolerance ? 'Deviation' : 'Completed'
-  });
-
-  recordAudit(db, {
-    category: 'Weighing',
-    entityRef: batch.batchNumber,
-    action: `${wasAlreadyVerified ? 'Re-weighed' : 'Confirmed'} ${alloc.materialName} (${lotEntry.lotCode})${isOutOfTolerance ? ' [Deviation]' : ''}`,
-    details: `${reweighPrefix}Target ${lotEntry.allocatedKg.toFixed(3)} kg -> Actual ${actualKg.toFixed(3)} kg${scaleLabel}${tolTag}${authorizerLabel}${noteLabel}`,
-    operator: op
+  applyRecordedWeightToBatch({
+    db,
+    batch,
+    alloc,
+    lotEntry,
+    actualKg,
+    operatorLabel: op,
+    scaleLabel,
+    entryMethod: isPreWeighed ? 'scale' : body.entryMethod === 'manual' ? 'manual' : 'scale',
+    scaleId: body.scaleId,
+    isPreWeighed,
+    isFullPack,
+    notes: body.operatorNotes !== undefined ? notesTrimmed : undefined,
+    authorizerLabel,
+    appendJobEventFn: appendJobEvent
   });
 
   saveDatabase(db);
@@ -3645,6 +3641,12 @@ app.post('/api/batches/:id/partial-weigh', requirePerm('action:weigh'), asyncHan
   const lotEntry = findLotEntry(alloc, body);
   if (!lotEntry) {
     res.status(404).json({ error: 'Lot allocation entry not found.' });
+    return;
+  }
+
+  const plcLineErr = getBatchActiveJobLineError(db, batch.id, lotEntry.entryId);
+  if (plcLineErr) {
+    res.status(409).json({ error: plcLineErr });
     return;
   }
 
@@ -3836,6 +3838,11 @@ app.post('/api/batches/:id/recalculate-overdose', requirePerm('action:overdoseRe
     res.status(400).json({ error: 'Overdosage recalculation only applies to active batches.' });
     return;
   }
+  const plcBatchLockErr = getBatchWholeLockPlcError(db, batch.id);
+  if (plcBatchLockErr) {
+    res.status(409).json({ error: plcBatchLockErr });
+    return;
+  }
 
   const scaleObj = body.scaleId ? db.scales.find((s) => s.id === body.scaleId) : undefined;
   if (body.scaleId && !scaleObj) {
@@ -3988,6 +3995,11 @@ app.post('/api/batches/:id/resize-adjust', requirePerm('action:overdoseRecalc'),
   }
   if (batch.status !== 'In Progress' && batch.status !== 'Planned') {
     res.status(400).json({ error: 'Mid-process resize & adjustment only applies to active batches.' });
+    return;
+  }
+  const plcBatchLockErr = getBatchWholeLockPlcError(db, batch.id);
+  if (plcBatchLockErr) {
+    res.status(409).json({ error: plcBatchLockErr });
     return;
   }
 
@@ -4225,6 +4237,15 @@ app.patch('/api/batches/:id/picking', requirePerm('action:weigh'), (req, res) =>
       item.pickedAt = item.pickedAt || nowIso;
     }
   } else if (body.materialId && body.lotCode) {
+    const alloc = batch.allocations.find((a) => a.materialId === body.materialId);
+    const matchingLot = alloc?.lotsUsed.find((l) => l.lotCode === body.lotCode);
+    if (matchingLot) {
+      const plcLineErr = getBatchActiveJobLineError(db, batch.id, matchingLot.entryId);
+      if (plcLineErr) {
+        res.status(409).json({ error: plcLineErr });
+        return;
+      }
+    }
     const item = batch.pickingItems.find(
       (p) => p.materialId === body.materialId && p.lotCode === body.lotCode
     );
@@ -4728,6 +4749,12 @@ app.patch('/api/batches/:id/qa-release', requirePerm('action:batchQaRelease'), a
   }
 
   const decision = body.decision === 'Rejected' ? 'Rejected' : 'Released';
+  if (decision === 'Released' && batchHasSimulatedPlcWeight(db, batch)) {
+    res.status(400).json({
+      error: 'QA release is blocked because this batch contains one or more SIMULATED PLC weights. Reject the batch or re-weigh with verified hardware.'
+    });
+    return;
+  }
   const qaUser = req.authUser!;
   const qaOfficer = qaUser.name;
   const notes = body.qaReleaseNotes?.trim() || 'Batch specifications verified.';
@@ -4855,6 +4882,7 @@ app.post('/api/batches/:id/cancel', requirePerm('action:batchManage'), asyncHand
   }
 
   batch.status = 'Cancelled';
+  cancelQueuedJobsForBatch(db, batch.id, `Batch ${batch.batchNumber} cancelled.`, req.authUser!.name);
   appendJobEvent(db, batch.jobOrderId, {
     batchNumber: batch.batchNumber,
     phase: 'Job Dispatch',
@@ -5690,6 +5718,910 @@ app.get('/api/export/xml', requirePerm('action:complianceExport'), asyncHandler(
   res.setHeader('Content-Disposition', `attachment; filename="batchledger-export-${localTodayIso()}.xml"`);
   res.send(xml);
 }));
+
+// =========================================================================
+// KEYENCE PLC BRIDGE (Admin/Config + Weighing + External Bridge API)
+// =========================================================================
+
+// Lightweight status indicator for weighing operators (does NOT expose config/keys)
+app.get('/api/plc/indicator', requireAuth, (_req, res) => {
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+  res.json({
+    enabled: cfg.enabled,
+    online: isPlcBridgeOnline(cfg),
+    stationName: cfg.stationName,
+    simulated: cfg.simulatePlc
+  });
+});
+
+// Full PLC Bridge status & data (strictly action:scaleConfig)
+app.get('/api/plc/status', requirePerm('action:scaleConfig'), (_req, res) => {
+  const db = loadDatabase();
+  ensurePlcCollections(db);
+  const pastStations = Array.from(
+    new Set(
+      [
+        ...db.batches.map((b) => b.productionLine?.trim()),
+        ...db.jobOrders.map((j) => j.productionLine?.trim())
+      ].filter((s): s is string => Boolean(s))
+    )
+  ).sort((a, b) => a.localeCompare(b));
+
+  res.json({
+    config: toPlcConfigPublic(db),
+    materialCodes: db.plcMaterialCodes ?? [],
+    jobs: [...(db.plcJobs ?? [])].sort((a, b) => b.jobNumber - a.jobNumber),
+    failedRecords: [...(db.plcRecords ?? [])]
+      .filter((r) => r.matchStatus === 'Failed')
+      .sort((a, b) => (b.processedAtIso || '').localeCompare(a.processedAtIso || '')),
+    recentRecords: [...(db.plcRecords ?? [])]
+      .sort((a, b) => (b.processedAtIso || '').localeCompare(a.processedAtIso || ''))
+      .slice(0, 50),
+    pastStations,
+    batchLinks: db.plcBatchLinks ?? []
+  });
+});
+
+// Create / replace pairing key (locked while any job is Sent or Accepted; key shown ONCE)
+app.post('/api/plc/pairing-key', requirePerm('action:scaleConfig'), (req, res) => {
+  const db = loadDatabase();
+  if (hasActivePlcLock(db)) {
+    res.status(409).json({
+      error: 'Pairing key cannot be changed while a PLC job is Sent or Accepted. Stop it at the PLC first.'
+    });
+    return;
+  }
+  const cfg = ensurePlcConfig(db);
+  const { key, hash, prefix } = generateBridgeKey();
+  const nowIso = new Date().toISOString();
+  const replaced = Boolean(cfg.pairingKeyHash);
+
+  cfg.pairingKeyHash = hash;
+  cfg.pairingKeyPrefix = prefix;
+  cfg.pairingKeyCreatedAt = nowIso;
+  cfg.updatedBy = req.authUser!.name;
+  cfg.updatedAtIso = nowIso;
+
+  recordAudit(db, {
+    category: 'PLC',
+    entityRef: 'PLC Bridge',
+    action: replaced ? 'Pairing Key Replaced' : 'Pairing Key Created',
+    details: `Key prefix ${prefix}... generated by ${req.authUser!.name}. Plaintext shown once and stored as scrypt hash only.`,
+    operator: req.authUser!.name
+  });
+
+  saveDatabase(db);
+  res.json({
+    pairingKey: key,
+    config: toPlcConfigPublic(db)
+  });
+});
+
+// Cancel active pairing key (locked while any job is Sent or Accepted)
+app.delete('/api/plc/pairing-key', requirePerm('action:scaleConfig'), (req, res) => {
+  const db = loadDatabase();
+  if (hasActivePlcLock(db)) {
+    res.status(409).json({
+      error: 'Pairing key cannot be cancelled while a PLC job is Sent or Accepted. Stop it at the PLC first.'
+    });
+    return;
+  }
+  const cfg = ensurePlcConfig(db);
+  const hadKey = Boolean(cfg.pairingKeyHash);
+  delete cfg.pairingKeyHash;
+  delete cfg.pairingKeyPrefix;
+  delete cfg.pairingKeyCreatedAt;
+  cfg.updatedBy = req.authUser!.name;
+  cfg.updatedAtIso = new Date().toISOString();
+
+  if (hadKey) {
+    recordAudit(db, {
+      category: 'PLC',
+      entityRef: 'PLC Bridge',
+      action: 'Pairing Key Cancelled',
+      details: `Active pairing key revoked by ${req.authUser!.name}.`,
+      operator: req.authUser!.name
+    });
+  }
+
+  saveDatabase(db);
+  res.json({ config: toPlcConfigPublic(db) });
+});
+
+// Update PLC link enabled, station name, or simulation mode
+app.patch('/api/plc/settings', requirePerm('action:scaleConfig'), (req, res) => {
+  const body = req.body as {
+    enabled?: boolean;
+    stationName?: string;
+    simulatePlc?: boolean;
+  };
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+  const locked = hasActivePlcLock(db);
+  const changes: string[] = [];
+
+  if (body.enabled !== undefined || body.stationName !== undefined) {
+    if (locked) {
+      res.status(409).json({
+        error: 'PLC link and station settings are locked while a job is Sent or Accepted.'
+      });
+      return;
+    }
+  }
+
+  if (body.enabled !== undefined && Boolean(body.enabled) !== cfg.enabled) {
+    cfg.enabled = Boolean(body.enabled);
+    changes.push(`Link ${cfg.enabled ? 'enabled' : 'disabled'}`);
+  }
+  if (body.stationName !== undefined) {
+    const cleanStation = String(body.stationName).trim().slice(0, 120);
+    if (cleanStation !== cfg.stationName) {
+      changes.push(`Station "${cfg.stationName || 'Unassigned'}" -> "${cleanStation || 'Unassigned'}"`);
+      cfg.stationName = cleanStation;
+    }
+  }
+  if (body.simulatePlc !== undefined && Boolean(body.simulatePlc) !== cfg.simulatePlc) {
+    if (req.authUser!.role !== 'Administrator') {
+      res.status(403).json({
+        error: 'Only Administrators can turn Simulate PLC on or off.'
+      });
+      return;
+    }
+    cfg.simulatePlc = Boolean(body.simulatePlc);
+    changes.push(`Simulate PLC ${cfg.simulatePlc ? 'turned ON' : 'turned OFF'}`);
+  }
+
+  if (changes.length > 0) {
+    cfg.updatedBy = req.authUser!.name;
+    cfg.updatedAtIso = new Date().toISOString();
+    recordAudit(db, {
+      category: 'PLC',
+      entityRef: 'PLC Bridge',
+      action: 'PLC Settings Updated',
+      details: changes.join('; '),
+      operator: req.authUser!.name
+    });
+    saveDatabase(db);
+  }
+
+  res.json({ config: toPlcConfigPublic(db) });
+});
+
+// Save material PLC codes (integers 1..999999, unique, no duplicates, locked while Sent/Accepted)
+app.put('/api/plc/material-codes', requirePerm('action:scaleConfig'), (req, res) => {
+  const body = req.body as {
+    codes?: Array<{ materialId: string; plcCode: number | string | null | '' }>;
+  };
+  const db = loadDatabase();
+  if (hasActivePlcLock(db)) {
+    res.status(409).json({
+      error: 'Material PLC codes are locked while a job is Sent or Accepted.'
+    });
+    return;
+  }
+  ensurePlcCollections(db);
+
+  if (!Array.isArray(body.codes)) {
+    res.status(400).json({ error: 'codes array is required.' });
+    return;
+  }
+
+  const validMaterialIds = new Set(db.materials.map((m) => m.id));
+  const nextMap = new Map<string, number>();
+
+  for (const item of db.plcMaterialCodes!) {
+    if (validMaterialIds.has(item.materialId)) {
+      nextMap.set(item.materialId, item.plcCode);
+    }
+  }
+
+  for (const entry of body.codes) {
+    const matId = String(entry.materialId ?? '').trim();
+    if (!validMaterialIds.has(matId)) {
+      res.status(400).json({ error: `Material ${matId} not found.` });
+      return;
+    }
+    const rawVal = entry.plcCode;
+    if (rawVal === null || rawVal === '' || rawVal === undefined) {
+      nextMap.delete(matId);
+      continue;
+    }
+    const num = Number(rawVal);
+    if (
+      !Number.isInteger(num) ||
+      num < PLC_MATERIAL_CODE_MIN ||
+      num > PLC_MATERIAL_CODE_MAX
+    ) {
+      res.status(400).json({
+        error: `PLC code must be a whole number from ${PLC_MATERIAL_CODE_MIN} to ${PLC_MATERIAL_CODE_MAX}.`
+      });
+      return;
+    }
+    nextMap.set(matId, num);
+  }
+
+  // Enforce strict uniqueness across all materials
+  const seenCodes = new Map<number, string>();
+  for (const [matId, code] of nextMap.entries()) {
+    if (seenCodes.has(code)) {
+      const firstMat = db.materials.find((m) => m.id === seenCodes.get(code));
+      const secondMat = db.materials.find((m) => m.id === matId);
+      res.status(400).json({
+        error: `Duplicate PLC code ${code}: already assigned to ${firstMat?.name || seenCodes.get(code)} and ${secondMat?.name || matId}.`
+      });
+      return;
+    }
+    seenCodes.set(code, matId);
+  }
+
+  db.plcMaterialCodes = Array.from(nextMap.entries()).map(([materialId, plcCode]) => ({
+    id: materialId,
+    materialId,
+    plcCode
+  }));
+
+  recordAudit(db, {
+    category: 'PLC',
+    entityRef: 'Material PLC Codes',
+    action: 'Updated Material PLC Codes',
+    details: `${db.plcMaterialCodes.length} of ${db.materials.length} raw materials have PLC codes assigned.`,
+    operator: req.authUser!.name
+  });
+
+  saveDatabase(db);
+  res.json({ materialCodes: db.plcMaterialCodes });
+});
+
+// Retry a Rejected, Failed, or Cancelled job (creates a NEW job number)
+app.post('/api/plc/jobs/:jobNumber/retry', requirePerm('action:scaleConfig'), (req, res) => {
+  const jobNumber = Number(req.params.jobNumber);
+  const db = loadDatabase();
+  ensurePlcCollections(db);
+  const oldJob = db.plcJobs!.find((j) => j.jobNumber === jobNumber);
+  if (!oldJob) {
+    res.status(404).json({ error: `PLC job #${jobNumber} not found.` });
+    return;
+  }
+  if (!RETRYABLE_PLC_JOB_STATUSES.includes(oldJob.status)) {
+    res.status(400).json({
+      error: `Retry is only allowed for Rejected, Failed, or Cancelled jobs (current status: ${oldJob.status}).`
+    });
+    return;
+  }
+
+  const batch = db.batches.find((b) => b.id === oldJob.batchId);
+  if (!batch) {
+    res.status(404).json({ error: 'Linked batch not found.' });
+    return;
+  }
+  const batchCheck = validatePlcBatchCanSend(db, batch);
+  if (!batchCheck.ok) {
+    res.status(400).json({ error: batchCheck.error });
+    return;
+  }
+
+  const lines = buildBatchPlcLines(db, batch);
+  const line = lines.find((l) => l.entryId === oldJob.entryId);
+  if (!line) {
+    res.status(404).json({ error: 'Linked lot line not found on batch.' });
+    return;
+  }
+  if (line.verified) {
+    res.status(400).json({ error: 'This line is already weighed.' });
+    return;
+  }
+  if (line.activeJob) {
+    res.status(409).json({
+      error: `Cannot retry: line already has active job #${line.activeJob.jobNumber} (${line.activeJob.status}).`
+    });
+    return;
+  }
+  if (!line.eligible || line.materialCode === null) {
+    res.status(400).json({
+      error: `Line cannot be sent: ${line.reasons.join(' ')}`
+    });
+    return;
+  }
+
+  const link = ensureBatchPlcLink(db, batch.id);
+  const nextJobNo = allocateNextPlcJobNumber(db);
+  const nowIso = new Date().toISOString();
+  const cfg = ensurePlcConfig(db);
+
+  const newJob: PlcJob = {
+    id: `plcjob-${nextJobNo}`,
+    jobNumber: nextJobNo,
+    batchNumber: link.plcBatchNumber,
+    lineNumber: line.lineNumber,
+    materialCode: line.materialCode,
+    targetGrams: line.targetGrams,
+    toleranceGrams: line.toleranceGrams,
+    batchId: batch.id,
+    batchCode: batch.batchNumber,
+    materialId: line.materialId,
+    materialName: line.materialName,
+    sku: line.sku,
+    lotId: line.lotId,
+    lotCode: line.lotCode,
+    entryId: line.entryId,
+    stationName: cfg.stationName || batch.productionLine,
+    status: 'Queued',
+    simulated: false,
+    retryOfJobNumber: oldJob.jobNumber,
+    createdBy: req.authUser!.name,
+    createdAtIso: nowIso
+  };
+  db.plcJobs!.unshift(newJob);
+
+  recordAudit(db, {
+    category: 'PLC',
+    entityRef: batch.batchNumber,
+    action: `Retried PLC Job #${oldJob.jobNumber} -> #${newJob.jobNumber}`,
+    details: `${line.materialName} (${line.lotCode}), target ${line.targetGrams} g ±${line.toleranceGrams} g.`,
+    operator: req.authUser!.name
+  });
+
+  saveDatabase(db);
+  res.status(201).json({ job: newJob });
+});
+
+// Cancel a Queued job only; refuse Sent/Accepted with exact prompt message
+app.post('/api/plc/jobs/:jobNumber/cancel', requirePerm('action:scaleConfig'), (req, res) => {
+  const jobNumber = Number(req.params.jobNumber);
+  const db = loadDatabase();
+  ensurePlcCollections(db);
+  const job = db.plcJobs!.find((j) => j.jobNumber === jobNumber);
+  if (!job) {
+    res.status(404).json({ error: `PLC job #${jobNumber} not found.` });
+    return;
+  }
+  if (job.status === 'Sent' || job.status === 'Accepted') {
+    res.status(409).json({ error: 'Stop it at the PLC first' });
+    return;
+  }
+  if (job.status !== 'Queued') {
+    res.status(400).json({
+      error: `Only Queued jobs can be cancelled (current status: ${job.status}).`
+    });
+    return;
+  }
+
+  job.status = 'Cancelled';
+  job.errorReason = `Cancelled by ${req.authUser!.name}.`;
+  job.completedAt = new Date().toISOString();
+
+  recordAudit(db, {
+    category: 'PLC',
+    entityRef: job.batchCode,
+    action: `PLC Job #${job.jobNumber} Cancelled`,
+    details: `${job.materialName} (${job.lotCode}) cancelled from queue.`,
+    operator: req.authUser!.name
+  });
+
+  saveDatabase(db);
+  res.json({ job });
+});
+
+// Batch-specific PLC state for weighing terminal & 5-second polling
+app.get('/api/batches/:id/plc', requireAuth, (req, res) => {
+  const { id } = req.params;
+  const db = loadDatabase();
+  const batch = db.batches.find((b) => b.id === id);
+  if (!batch) {
+    res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  const cfg = ensurePlcConfig(db);
+  const lines = buildBatchPlcLines(db, batch);
+  const batchCheck = validatePlcBatchCanSend(db, batch);
+  const link = getBatchPlcLink(db, batch.id);
+  const hasActiveJobs = lines.some((l) => Boolean(l.activeJob));
+  const hasSimulatedWeight = batchHasSimulatedPlcWeight(db, batch);
+
+  res.json({
+    enabled: cfg.enabled,
+    online: isPlcBridgeOnline(cfg),
+    stationName: cfg.stationName,
+    simulatedMode: cfg.simulatePlc,
+    canSend: batchCheck.ok,
+    cannotSendReason: batchCheck.ok ? null : batchCheck.error,
+    batchLink: link,
+    hasActiveJobs,
+    hasSimulatedWeight,
+    lines,
+    jobs: (db.plcJobs ?? [])
+      .filter((j) => j.batchId === batch.id)
+      .sort((a, b) => b.jobNumber - a.jobNumber)
+  });
+});
+
+// Send unweighed eligible lines of a batch to the PLC queue
+app.post('/api/batches/:id/plc/send', requirePerm('action:weigh'), (req, res) => {
+  const { id } = req.params;
+  const db = loadDatabase();
+  const batch = db.batches.find((b) => b.id === id);
+  if (!batch) {
+    res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  const batchCheck = validatePlcBatchCanSend(db, batch);
+  if (!batchCheck.ok) {
+    res.status(400).json({ error: batchCheck.error });
+    return;
+  }
+
+  const cfg = ensurePlcConfig(db);
+  const lines = buildBatchPlcLines(db, batch);
+  const link = ensureBatchPlcLink(db, batch.id);
+  const nowIso = new Date().toISOString();
+  const createdJobs: PlcJob[] = [];
+  const skippedLines: Array<{ entryId: string; materialName: string; lotCode: string; reasons: string[] }> = [];
+
+  for (const line of lines) {
+    if (line.verified) continue;
+    if (line.activeJob) {
+      skippedLines.push({
+        entryId: line.entryId,
+        materialName: line.materialName,
+        lotCode: line.lotCode,
+        reasons: [`Already queued/active as PLC job #${line.activeJob.jobNumber} (${line.activeJob.status}).`]
+      });
+      continue;
+    }
+    if (!line.eligible || line.materialCode === null) {
+      skippedLines.push({
+        entryId: line.entryId,
+        materialName: line.materialName,
+        lotCode: line.lotCode,
+        reasons: line.reasons
+      });
+      continue;
+    }
+
+    // Persist generated entryId onto the batch lot line so links remain exact
+    const alloc = batch.allocations.find((a) => a.materialId === line.materialId);
+    const entryObj = alloc?.lotsUsed.find((l) => l.lotId === line.lotId && (l.entryId === line.entryId || !l.entryId));
+    if (entryObj) ensureLotEntryId(entryObj, line.lineNumber);
+
+    const jobNo = allocateNextPlcJobNumber(db);
+    const job: PlcJob = {
+      id: `plcjob-${jobNo}`,
+      jobNumber: jobNo,
+      batchNumber: link.plcBatchNumber,
+      lineNumber: line.lineNumber,
+      materialCode: line.materialCode,
+      targetGrams: line.targetGrams,
+      toleranceGrams: line.toleranceGrams,
+      batchId: batch.id,
+      batchCode: batch.batchNumber,
+      materialId: line.materialId,
+      materialName: line.materialName,
+      sku: line.sku,
+      lotId: line.lotId,
+      lotCode: line.lotCode,
+      entryId: line.entryId,
+      stationName: cfg.stationName || batch.productionLine,
+      status: 'Queued',
+      simulated: false,
+      createdBy: req.authUser!.name,
+      createdAtIso: nowIso
+    };
+    db.plcJobs!.unshift(job);
+    createdJobs.push(job);
+  }
+
+  if (createdJobs.length > 0) {
+    recordAudit(db, {
+      category: 'PLC',
+      entityRef: batch.batchNumber,
+      action: `Queued ${createdJobs.length} PLC Job${createdJobs.length === 1 ? '' : 's'}`,
+      details: `Jobs #${createdJobs.map((j) => j.jobNumber).join(', #')} sent to station "${cfg.stationName || batch.productionLine}".`,
+      operator: req.authUser!.name
+    });
+    saveDatabase(db);
+  }
+
+  res.status(createdJobs.length > 0 ? 201 : 400).json({
+    error:
+      createdJobs.length === 0
+        ? skippedLines.length > 0
+          ? 'No eligible unweighed lines could be sent to the PLC. Check the reasons next to each line.'
+          : 'All lines in this batch are already weighed.'
+        : undefined,
+    createdJobs,
+    skippedLines
+  });
+});
+
+// Resume PLC sending after out-of-tolerance deviation (action:overdoseRecalc + PIN + reason, NEVER save PIN)
+app.post('/api/batches/:id/plc/resume-deviation', requirePerm('action:overdoseRecalc'), (req, res) => {
+  const { id } = req.params;
+  const body = req.body as {
+    pin?: string;
+    reason?: string;
+  };
+  const db = loadDatabase();
+  const batch = db.batches.find((b) => b.id === id);
+  if (!batch) {
+    res.status(404).json({ error: 'Batch run not found.' });
+    return;
+  }
+  const link = getBatchPlcLink(db, batch.id);
+  if (!link || !link.plcPaused) {
+    res.status(400).json({ error: 'PLC sending is not paused for this batch.' });
+    return;
+  }
+
+  const reason = String(body.reason ?? '').trim().slice(0, 350);
+  if (reason.length < 5) {
+    res.status(400).json({ error: 'Please enter an approval reason (at least 5 characters).' });
+    return;
+  }
+  const pin = String(body.pin ?? '').trim();
+  if (!pin) {
+    res.status(400).json({ error: 'PIN is required to approve resuming PLC sending.' });
+    return;
+  }
+  const approver = db.users.find((u) => u.id === req.authUser!.id);
+  if (!approver) {
+    res.status(403).json({ error: 'Approving user not found.' });
+    return;
+  }
+  const pinCheck = verifyUserPinWithRateLimit(
+    db,
+    req,
+    approver,
+    pin,
+    batch.batchNumber,
+    'PLC Deviation Resume Approval'
+  );
+  if (!pinCheck.ok) {
+    res.status(pinCheck.status).json({ error: pinCheck.error });
+    return;
+  }
+
+  const previousPauseReason = link.pauseReason || 'Out of tolerance deviation';
+  link.plcPaused = false;
+  delete link.pauseReason;
+  delete link.pauseBy;
+  delete link.pauseAt;
+  delete link.pausedJobNumber;
+
+  recordAudit(db, {
+    category: 'PLC',
+    entityRef: batch.batchNumber,
+    action: 'PLC Deviation Pause Approved & Resumed',
+    details: `Approved by ${approver.name} (${approver.role}). Previous pause: "${previousPauseReason}". Reason: "${reason}".`,
+    operator: approver.name
+  });
+
+  saveDatabase(db);
+  res.json({ batchLink: link });
+});
+
+// Admin-only PLC Simulator: processes next job using the exact same server logic
+app.post('/api/plc/simulate/run', requirePerm('action:scaleConfig'), (req, res) => {
+  if (req.authUser!.role !== 'Administrator') {
+    res.status(403).json({ error: 'Only Administrators can run the PLC simulator.' });
+    return;
+  }
+  const body = req.body as {
+    scenario?: PlcSimulationScenario;
+  };
+  const scenario: PlcSimulationScenario =
+    body.scenario === 'out_of_tolerance' ||
+    body.scenario === 'rejected' ||
+    body.scenario === 'duplicate'
+      ? body.scenario
+      : 'normal';
+
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+  if (!cfg.simulatePlc) {
+    res.status(400).json({ error: 'Turn on "Simulate PLC" first before running a simulated step.' });
+    return;
+  }
+
+  if (scenario === 'duplicate') {
+    const lastMatched = (db.plcRecords ?? []).find((r) => r.matchStatus === 'Matched');
+    if (!lastMatched) {
+      res.status(400).json({
+        error: 'No previous matched PLC record exists to duplicate. Run a normal simulated weight first.'
+      });
+      return;
+    }
+    const dupResult = processIncomingPlcRecord({
+      db,
+      rawBody: { ...lastMatched.rawPayload },
+      simulated: true,
+      appendJobEventFn: appendJobEvent
+    });
+    saveDatabase(db);
+    res.json({
+      scenario,
+      result: dupResult
+    });
+    return;
+  }
+
+  const next = getNextEligiblePlcJob(db, { allowWhenSimulated: true });
+  if (!next.job) {
+    res.status(404).json({
+      error: next.skippedReasons[0] || 'No eligible Queued or Sent PLC jobs waiting.'
+    });
+    return;
+  }
+  const job = next.job;
+  const nowIso = new Date().toISOString();
+  job.simulated = true;
+  if (job.status === 'Queued') {
+    job.status = 'Sent';
+    job.sentAt = nowIso;
+  }
+
+  if (scenario === 'rejected') {
+    job.status = 'Rejected';
+    job.errorReason = 'SIMULATED PLC rejection (operator test).';
+    job.completedAt = nowIso;
+    recordAudit(db, {
+      category: 'PLC',
+      entityRef: job.batchCode,
+      action: `PLC Job #${job.jobNumber} Rejected [SIMULATED]`,
+      details: `${job.materialName} (${job.lotCode}): ${job.errorReason}`,
+      operator: `${req.authUser!.name} (PLC Simulator)`
+    });
+    saveDatabase(db);
+    res.json({
+      scenario,
+      job,
+      message: `Simulated rejection recorded for Job #${job.jobNumber}.`
+    });
+    return;
+  }
+
+  // Accept then weigh
+  if (job.status === 'Sent') {
+    job.status = 'Accepted';
+    job.acceptedAt = nowIso;
+  }
+
+  const actualGrams =
+    scenario === 'out_of_tolerance'
+      ? job.targetGrams + Math.max(job.toleranceGrams + 50, Math.round(job.targetGrams * 0.1))
+      : job.targetGrams;
+
+  const recNumber = (db.plcRecords?.length ?? 0) + 1;
+  const recordResult = processIncomingPlcRecord({
+    db,
+    rawBody: {
+      recordNumber: recNumber,
+      plcSessionId: 'SIM-KEYENCE-01',
+      jobNumber: job.jobNumber,
+      batchNumber: job.batchNumber,
+      lineNumber: job.lineNumber,
+      materialCode: job.materialCode,
+      actualGrams,
+      alarmCode: scenario === 'out_of_tolerance' ? 102 : 0,
+      timestamp: nowIso
+    },
+    simulated: true,
+    appendJobEventFn: appendJobEvent
+  });
+
+  saveDatabase(db);
+  res.json({
+    scenario,
+    job,
+    record: recordResult.record,
+    pausedBatch: Boolean(recordResult.pausedBatch),
+    message: recordResult.message
+  });
+});
+
+// -------------------------------------------------------------------------
+// EXTERNAL BRIDGE API (/api/bridge/*)
+// Requires BOTH x-firebase-token (verified by middleware above) AND
+// X-Bridge-Key header verified against stored scrypt hash. No user PIN.
+// -------------------------------------------------------------------------
+function requireBridgeKey(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const firebaseUid = getActiveFirebaseContext()?.uid || 'default';
+  const rateCheck = checkAuthRateLimit('bridge', firebaseUid, clientIp);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    res.status(429).json({ error: rateCheck.error });
+    return;
+  }
+
+  const providedKey = String(req.headers['x-bridge-key'] ?? '').trim();
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+
+  if (!providedKey || !cfg.pairingKeyHash || !verifyBridgeKey(providedKey, cfg.pairingKeyHash)) {
+    const failure = recordAuthFailure('bridge', firebaseUid, clientIp);
+    if (failure.locked) {
+      res.setHeader('Retry-After', String(failure.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many invalid bridge pairing keys. Access temporarily locked.'
+      });
+      return;
+    }
+    res.status(401).json({ error: 'Invalid or missing X-Bridge-Key header.' });
+    return;
+  }
+
+  clearAuthFailures('bridge', firebaseUid, clientIp);
+  next();
+}
+
+// 1) POST /api/bridge/heartbeat
+app.post('/api/bridge/heartbeat', requireBridgeKey, (req, res) => {
+  const body = req.body as {
+    version?: string;
+    bridgeVersion?: string;
+    plcConnected?: boolean;
+  };
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+  const nowIso = new Date().toISOString();
+
+  cfg.bridgeVersion = String(body.version ?? body.bridgeVersion ?? cfg.bridgeVersion ?? 'unknown')
+    .trim()
+    .slice(0, 64);
+  cfg.plcConnected = Boolean(body.plcConnected);
+  cfg.lastHeartbeatAt = nowIso;
+
+  saveDatabase(db);
+  res.json({
+    ok: true,
+    serverTime: nowIso,
+    enabled: cfg.enabled,
+    stationName: cfg.stationName,
+    simulatePlc: cfg.simulatePlc
+  });
+});
+
+// 2) GET /api/bridge/jobs/next
+app.get('/api/bridge/jobs/next', requireBridgeKey, (_req, res) => {
+  const db = loadDatabase();
+  const result = getNextEligiblePlcJob(db);
+  if (result.skippedReasons.length > 0) {
+    saveDatabase(db);
+  }
+  if (!result.job) {
+    res.json({ job: null, reason: result.skippedReasons[0] ?? null });
+    return;
+  }
+  const j = result.job;
+  res.json({
+    job: {
+      jobNumber: j.jobNumber,
+      batchNumber: j.batchNumber,
+      lineNumber: j.lineNumber,
+      materialCode: j.materialCode,
+      targetGrams: j.targetGrams,
+      toleranceGrams: j.toleranceGrams,
+      status: j.status,
+      batchCode: j.batchCode,
+      materialName: j.materialName,
+      lotCode: j.lotCode
+    }
+  });
+});
+
+// 3) POST /api/bridge/jobs/:jobNumber/status
+app.post('/api/bridge/jobs/:jobNumber/status', requireBridgeKey, (req, res) => {
+  const jobNumber = Number(req.params.jobNumber);
+  const body = req.body as {
+    status?: string;
+    reason?: string;
+    errorReason?: string;
+  };
+  const nextStatus = String(body.status ?? '').trim() as PlcJobStatus;
+  if (
+    nextStatus !== 'Sent' &&
+    nextStatus !== 'Accepted' &&
+    nextStatus !== 'Rejected' &&
+    nextStatus !== 'Failed'
+  ) {
+    res.status(400).json({
+      error: 'Bridge status must be one of: Sent, Accepted, Rejected, Failed.'
+    });
+    return;
+  }
+
+  const db = loadDatabase();
+  ensurePlcCollections(db);
+  const cfg = ensurePlcConfig(db);
+  if (cfg.simulatePlc) {
+    res.status(409).json({
+      error: 'PLC simulation mode is enabled; real bridge status updates are disabled.'
+    });
+    return;
+  }
+
+  const job = db.plcJobs!.find((j) => j.jobNumber === jobNumber);
+  if (!job) {
+    res.status(404).json({ error: `PLC job #${jobNumber} not found.` });
+    return;
+  }
+  if (!canTransitionPlcJobStatus(job.status, nextStatus)) {
+    res.status(409).json({
+      error: `Cannot move PLC job #${jobNumber} backwards or out of terminal state (${job.status} -> ${nextStatus}).`
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const reason = String(body.reason ?? body.errorReason ?? '').trim().slice(0, 400);
+  const changed = job.status !== nextStatus;
+  job.status = nextStatus;
+
+  if (nextStatus === 'Sent' && !job.sentAt) {
+    job.sentAt = nowIso;
+  }
+  if (nextStatus === 'Accepted' && !job.acceptedAt) {
+    job.acceptedAt = nowIso;
+  }
+  if (nextStatus === 'Rejected' || nextStatus === 'Failed') {
+    job.errorReason = reason || `Reported ${nextStatus} by bridge.`;
+    job.completedAt = nowIso;
+  }
+
+  if (changed && (nextStatus === 'Rejected' || nextStatus === 'Failed')) {
+    recordAudit(db, {
+      category: 'PLC',
+      entityRef: job.batchCode,
+      action: `PLC Job #${job.jobNumber} ${nextStatus}`,
+      details: `${job.materialName} (${job.lotCode}): ${job.errorReason}`,
+      operator: `PLC ${cfg.stationName || 'Bridge'}`
+    });
+  }
+
+  saveDatabase(db);
+  res.json({
+    ok: true,
+    jobNumber: job.jobNumber,
+    status: job.status,
+    errorReason: job.errorReason ?? null
+  });
+});
+
+// 4) POST /api/bridge/records
+app.post('/api/bridge/records', requireBridgeKey, (req, res) => {
+  const db = loadDatabase();
+  const cfg = ensurePlcConfig(db);
+  if (cfg.simulatePlc) {
+    res.status(409).json({
+      error: 'PLC simulation mode is enabled; real bridge records are not accepted.'
+    });
+    return;
+  }
+  const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const result = processIncomingPlcRecord({
+    db,
+    rawBody,
+    simulated: false,
+    appendJobEventFn: appendJobEvent
+  });
+
+  saveDatabase(db);
+  res.status(result.status === 'failed' ? 200 : result.status === 'duplicate' ? 200 : 201).json({
+    ok: result.status !== 'failed',
+    status: result.status,
+    duplicate: result.status === 'duplicate',
+    pausedBatch: Boolean(result.pausedBatch),
+    recordId: result.record.id,
+    recordKey: result.record.recordKey,
+    failureReason: result.record.failureReason ?? null,
+    message: result.message
+  });
+});
 
 app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('Unhandled API error:', err);

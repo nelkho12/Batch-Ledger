@@ -177,6 +177,31 @@
         { "fieldPath": "operator", "order": "ASCENDING" },
         { "fieldPath": "timestamp", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "plcJobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "ownerUid", "order": "ASCENDING" },
+        { "fieldPath": "jobNumber", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "plcJobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "ownerUid", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "jobNumber", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "plcRecords",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "ownerUid", "order": "ASCENDING" },
+        { "fieldPath": "processedAtIso", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

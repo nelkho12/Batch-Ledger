@@ -10,6 +10,11 @@ import type {
   InventoryLot,
   JobOrder,
   ManufacturingDatabase,
+  PlcBatchLink,
+  PlcConfigRecord,
+  PlcJob,
+  PlcMaterialCode,
+  PlcRecord,
   ProductionEventLog,
   RawMaterial,
   Recipe,
@@ -114,7 +119,12 @@ export type CloudSubcollection =
   | 'movements'
   | 'scales'
   | 'calibrationLogs'
-  | 'auditTrail';
+  | 'auditTrail'
+  | 'plcConfigs'
+  | 'plcMaterialCodes'
+  | 'plcBatchLinks'
+  | 'plcJobs'
+  | 'plcRecords';
 
 const ORDERED_MUTABLE_COLLECTIONS: CloudSubcollection[] = [
   'workstationUsers',
@@ -123,13 +133,18 @@ const ORDERED_MUTABLE_COLLECTIONS: CloudSubcollection[] = [
   'scales',
   'lots',
   'jobOrders',
-  'batches'
+  'batches',
+  'plcConfigs',
+  'plcMaterialCodes',
+  'plcBatchLinks',
+  'plcJobs'
 ];
 
 const ORDERED_APPEND_COLLECTIONS: CloudSubcollection[] = [
   'movements',
   'calibrationLogs',
-  'auditTrail'
+  'auditTrail',
+  'plcRecords'
 ];
 
 const INITIAL_PAGE_LIMITS = {
@@ -142,7 +157,12 @@ const INITIAL_PAGE_LIMITS = {
   batches: 50,
   movements: 25,
   calibrationLogs: 25,
-  auditTrail: 25
+  auditTrail: 25,
+  plcConfigs: 5,
+  plcMaterialCodes: 500,
+  plcBatchLinks: 300,
+  plcJobs: 300,
+  plcRecords: 200
 } as const;
 
 interface SyncedDocSnapshot {
@@ -184,7 +204,12 @@ function createEmptyCollectionsMap(): Record<CloudSubcollection, Map<string, Syn
     movements: new Map(),
     scales: new Map(),
     calibrationLogs: new Map(),
-    auditTrail: new Map()
+    auditTrail: new Map(),
+    plcConfigs: new Map(),
+    plcMaterialCodes: new Map(),
+    plcBatchLinks: new Map(),
+    plcJobs: new Map(),
+    plcRecords: new Map()
   };
 }
 
@@ -723,6 +748,120 @@ function toCollectionDocFields(
       secondSigner: clampOptStr(item.secondSigner, 120)
     }) as Record<string, unknown>;
   }
+  if (col === 'plcConfigs') {
+    return stripUndefinedDeep({
+      id: clampStr(item.id || 'default', 128),
+      ownerUid,
+      enabled: Boolean(item.enabled),
+      stationName: clampStr(item.stationName, 120),
+      pairingKeyHash: clampOptStr(item.pairingKeyHash, 300),
+      pairingKeyPrefix: clampOptStr(item.pairingKeyPrefix, 32),
+      pairingKeyCreatedAt: clampOptStr(item.pairingKeyCreatedAt, 40),
+      simulatePlc: Boolean(item.simulatePlc),
+      bridgeVersion: clampOptStr(item.bridgeVersion, 64),
+      plcConnected: Boolean(item.plcConnected),
+      lastHeartbeatAt: clampOptStr(item.lastHeartbeatAt, 40),
+      lastRecordReceivedAt: clampOptStr(item.lastRecordReceivedAt, 40),
+      nextJobNumber: Math.max(1, Math.trunc(Number(item.nextJobNumber) || 1)),
+      nextBatchNumber: Math.max(1, Math.trunc(Number(item.nextBatchNumber) || 1)),
+      updatedBy: clampOptStr(item.updatedBy, 120),
+      updatedAtIso: clampOptStr(item.updatedAtIso, 40)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'plcMaterialCodes') {
+    return stripUndefinedDeep({
+      id: clampStr(item.id || item.materialId, 128),
+      ownerUid,
+      materialId: clampStr(item.materialId, 128),
+      plcCode: Math.min(999999, Math.max(1, Math.trunc(Number(item.plcCode) || 1)))
+    }) as Record<string, unknown>;
+  }
+  if (col === 'plcBatchLinks') {
+    return stripUndefinedDeep({
+      id: clampStr(item.id || item.batchId, 128),
+      ownerUid,
+      batchId: clampStr(item.batchId, 128),
+      plcBatchNumber: Math.max(1, Math.trunc(Number(item.plcBatchNumber) || 1)),
+      plcPaused: Boolean(item.plcPaused),
+      pauseReason: clampOptStr(item.pauseReason, 400),
+      pauseBy: clampOptStr(item.pauseBy, 120),
+      pauseAt: clampOptStr(item.pauseAt, 40),
+      ...(item.pausedJobNumber !== undefined
+        ? { pausedJobNumber: Math.max(0, Math.trunc(Number(item.pausedJobNumber) || 0)) }
+        : {}),
+      hasSimulatedWeight: Boolean(item.hasSimulatedWeight),
+      simulatedAt: clampOptStr(item.simulatedAt, 40)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'plcJobs') {
+    return stripUndefinedDeep({
+      id: clampStr(item.id, 128),
+      ownerUid,
+      jobNumber: Math.max(1, Math.trunc(Number(item.jobNumber) || 1)),
+      batchNumber: Math.max(1, Math.trunc(Number(item.batchNumber) || 1)),
+      lineNumber: Math.max(1, Math.trunc(Number(item.lineNumber) || 1)),
+      materialCode: Math.min(999999, Math.max(1, Math.trunc(Number(item.materialCode) || 1))),
+      targetGrams: Math.max(1, Math.trunc(Number(item.targetGrams) || 1)),
+      toleranceGrams: Math.max(0, Math.trunc(Number(item.toleranceGrams) || 0)),
+      batchId: clampStr(item.batchId, 128),
+      batchCode: clampStr(item.batchCode, 64),
+      materialId: clampStr(item.materialId, 128),
+      materialName: clampStr(item.materialName, 160),
+      sku: clampStr(item.sku, 64),
+      lotId: clampStr(item.lotId, 128),
+      lotCode: clampStr(item.lotCode, 80),
+      entryId: clampStr(item.entryId, 128),
+      stationName: clampStr(item.stationName, 120),
+      status: item.status,
+      ...(item.actualGrams !== undefined
+        ? { actualGrams: Math.max(0, Math.trunc(Number(item.actualGrams) || 0)) }
+        : {}),
+      ...(item.alarmCode !== undefined
+        ? { alarmCode: Math.max(0, Math.trunc(Number(item.alarmCode) || 0)) }
+        : {}),
+      errorReason: clampOptStr(item.errorReason, 400),
+      simulated: Boolean(item.simulated),
+      ...(item.retryOfJobNumber !== undefined
+        ? { retryOfJobNumber: Math.max(0, Math.trunc(Number(item.retryOfJobNumber) || 0)) }
+        : {}),
+      sentAt: clampOptStr(item.sentAt, 40),
+      acceptedAt: clampOptStr(item.acceptedAt, 40),
+      completedAt: clampOptStr(item.completedAt, 40),
+      createdBy: clampStr(item.createdBy, 120),
+      createdAtIso: clampStr(item.createdAtIso, 40)
+    }) as Record<string, unknown>;
+  }
+  if (col === 'plcRecords') {
+    const rawPayloadObj =
+      item.rawPayload && typeof item.rawPayload === 'object' && !Array.isArray(item.rawPayload)
+        ? (item.rawPayload as Record<string, unknown>)
+        : {};
+    const limitedRaw: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawPayloadObj).slice(0, 40)) {
+      if (v !== undefined) {
+        limitedRaw[clampStr(k, 64)] = typeof v === 'string' ? clampStr(v, 400) : v;
+      }
+    }
+    return stripUndefinedDeep({
+      id: clampStr(item.id, 128),
+      ownerUid,
+      recordKey: clampStr(item.recordKey, 200),
+      recordNumber: Math.max(0, Math.trunc(Number(item.recordNumber) || 0)),
+      plcSessionId: clampStr(item.plcSessionId, 128),
+      jobNumber: Math.max(0, Math.trunc(Number(item.jobNumber) || 0)),
+      batchNumber: Math.max(0, Math.trunc(Number(item.batchNumber) || 0)),
+      lineNumber: Math.max(0, Math.trunc(Number(item.lineNumber) || 0)),
+      materialCode: Math.max(0, Math.trunc(Number(item.materialCode) || 0)),
+      actualGrams: Math.trunc(Number(item.actualGrams) || 0),
+      alarmCode: Math.max(0, Math.trunc(Number(item.alarmCode) || 0)),
+      recordTime: clampStr(item.recordTime, 64),
+      rawPayload: limitedRaw,
+      matchStatus: item.matchStatus,
+      failureReason: clampOptStr(item.failureReason, 400),
+      simulated: Boolean(item.simulated),
+      processedAtIso: clampStr(item.processedAtIso, 40)
+    }) as Record<string, unknown>;
+  }
   return stripUndefinedDeep({
     ...item,
     ownerUid
@@ -857,6 +996,16 @@ function getCollectionArray(db: ManufacturingDatabase, col: CloudSubcollection):
       return db.calibrationLogs;
     case 'auditTrail':
       return db.auditTrail;
+    case 'plcConfigs':
+      return (db.plcConfigs ??= []);
+    case 'plcMaterialCodes':
+      return (db.plcMaterialCodes ??= []);
+    case 'plcBatchLinks':
+      return (db.plcBatchLinks ??= []);
+    case 'plcJobs':
+      return (db.plcJobs ??= []);
+    case 'plcRecords':
+      return (db.plcRecords ??= []);
   }
 }
 
@@ -1492,7 +1641,15 @@ export async function ensureWorkspaceHydratedFromFirestore(token: string): Promi
       batchesRes,
       movementsRes,
       calibrationLogsRes,
-      auditTrailRes
+      auditTrailRes,
+      plcConfigsRes,
+      plcMaterialCodesRes,
+      plcBatchLinksRes,
+      plcJobsRes,
+      plcRecordsRes,
+      activeQueuedJobsRes,
+      activeSentJobsRes,
+      activeAcceptedJobsRes
     ] = await Promise.all([
       queryOwnerCollectionPage(uid, 'materials', uid, token, {
         orderBy: [{ field: 'sku', direction: 'ASCENDING' }],
@@ -1528,7 +1685,48 @@ export async function ensureWorkspaceHydratedFromFirestore(token: string): Promi
       queryOwnerCollectionPage(uid, 'auditTrail', uid, token, {
         orderBy: [{ field: 'timestamp', direction: 'DESCENDING' }],
         limit: INITIAL_PAGE_LIMITS.auditTrail
-      })
+      }),
+      queryOwnerCollectionPage(uid, 'plcConfigs', uid, token, {
+        limit: INITIAL_PAGE_LIMITS.plcConfigs
+      }).catch(() => ({ docs: [], hasMore: false, nextCursor: null })),
+      queryOwnerCollectionPage(uid, 'plcMaterialCodes', uid, token, {
+        limit: INITIAL_PAGE_LIMITS.plcMaterialCodes
+      }).catch(() => ({ docs: [], hasMore: false, nextCursor: null })),
+      queryOwnerCollectionPage(uid, 'plcBatchLinks', uid, token, {
+        limit: INITIAL_PAGE_LIMITS.plcBatchLinks
+      }).catch(() => ({ docs: [], hasMore: false, nextCursor: null })),
+      queryOwnerCollectionPage(uid, 'plcJobs', uid, token, {
+        orderBy: [{ field: 'jobNumber', direction: 'DESCENDING' }],
+        limit: INITIAL_PAGE_LIMITS.plcJobs
+      }).catch(() => ({ docs: [], hasMore: false, nextCursor: null })),
+      queryOwnerCollectionPage(uid, 'plcRecords', uid, token, {
+        orderBy: [{ field: 'processedAtIso', direction: 'DESCENDING' }],
+        limit: INITIAL_PAGE_LIMITS.plcRecords
+      }).catch(() => ({ docs: [], hasMore: false, nextCursor: null })),
+      executeRunQuery(`plants/${uid}`, 'plcJobs', token, {
+        filters: [
+          { field: 'ownerUid', op: 'EQUAL', value: uid },
+          { field: 'status', op: 'EQUAL', value: 'Queued' }
+        ],
+        orderBy: [{ field: 'jobNumber', direction: 'ASCENDING' }],
+        limit: 200
+      }).catch(() => []),
+      executeRunQuery(`plants/${uid}`, 'plcJobs', token, {
+        filters: [
+          { field: 'ownerUid', op: 'EQUAL', value: uid },
+          { field: 'status', op: 'EQUAL', value: 'Sent' }
+        ],
+        orderBy: [{ field: 'jobNumber', direction: 'ASCENDING' }],
+        limit: 50
+      }).catch(() => []),
+      executeRunQuery(`plants/${uid}`, 'plcJobs', token, {
+        filters: [
+          { field: 'ownerUid', op: 'EQUAL', value: uid },
+          { field: 'status', op: 'EQUAL', value: 'Accepted' }
+        ],
+        orderBy: [{ field: 'jobNumber', direction: 'ASCENDING' }],
+        limit: 50
+      }).catch(() => [])
     ]);
 
     const ingest = <T>(
@@ -1580,6 +1778,24 @@ export async function ensureWorkspaceHydratedFromFirestore(token: string): Promi
     const auditTrail = ingest<AuditTrailEntry>('auditTrail', auditTrailRes.docs).sort((a, b) =>
       (b.timestamp || '').localeCompare(a.timestamp || '')
     );
+    const plcConfigs = ingest<PlcConfigRecord>('plcConfigs', plcConfigsRes.docs);
+    const plcMaterialCodes = ingest<PlcMaterialCode>('plcMaterialCodes', plcMaterialCodesRes.docs);
+    const plcBatchLinks = ingest<PlcBatchLink>('plcBatchLinks', plcBatchLinksRes.docs);
+    const mergedPlcJobDocsMap = new Map<string, FirestoreDocument>();
+    for (const d of [
+      ...plcJobsRes.docs,
+      ...activeQueuedJobsRes,
+      ...activeSentJobsRes,
+      ...activeAcceptedJobsRes
+    ]) {
+      mergedPlcJobDocsMap.set(docIdFromName(d.name), d);
+    }
+    const plcJobs = ingest<PlcJob>('plcJobs', Array.from(mergedPlcJobDocsMap.values())).sort(
+      (a, b) => b.jobNumber - a.jobNumber
+    );
+    const plcRecords = ingest<PlcRecord>('plcRecords', plcRecordsRes.docs).sort((a, b) =>
+      (b.processedAtIso || '').localeCompare(a.processedAtIso || '')
+    );
 
     state.pagination = {
       lots: { hasMore: lotsRes.hasMore, nextCursor: lotsRes.nextCursor },
@@ -1604,6 +1820,11 @@ export async function ensureWorkspaceHydratedFromFirestore(token: string): Promi
       scales,
       calibrationLogs,
       auditTrail,
+      plcConfigs,
+      plcMaterialCodes,
+      plcBatchLinks,
+      plcJobs,
+      plcRecords,
       pagination: state.pagination
     };
     state.workspaceHydrated = true;
@@ -1898,7 +2119,13 @@ export async function flushDatabaseToFirestore(
       }
 
       // Only delete explicit deletions on non-paginated master collections or if workspace hydrated
-      if (col === 'scales' || col === 'workstationUsers' || col === 'materials' || col === 'recipes') {
+      if (
+        col === 'scales' ||
+        col === 'workstationUsers' ||
+        col === 'materials' ||
+        col === 'recipes' ||
+        col === 'plcMaterialCodes'
+      ) {
         for (const prevId of prevMap.keys()) {
           if (!nextIds.has(prevId)) {
             writes.push({ delete: `${plantName}/${col}/${prevId}` });
@@ -1932,7 +2159,13 @@ export async function flushDatabaseToFirestore(
     state.syncedPlantFields = nextPlantFields;
     // Preserve un-fetched paginated entries in collections map while updating active ones
     for (const col of ORDERED_MUTABLE_COLLECTIONS) {
-      if (col === 'lots' || col === 'jobOrders' || col === 'batches') {
+      if (
+        col === 'lots' ||
+        col === 'jobOrders' ||
+        col === 'batches' ||
+        col === 'plcJobs' ||
+        col === 'plcBatchLinks'
+      ) {
         for (const [k, v] of nextCollectionMaps[col]) {
           state.collections[col].set(k, v);
         }

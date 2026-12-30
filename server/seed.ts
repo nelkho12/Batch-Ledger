@@ -134,6 +134,11 @@ export function createSeedDatabase(): ManufacturingDatabase {
         ]
       }
     ],
-    auditTrail: []
+    auditTrail: [],
+    plcConfigs: [],
+    plcMaterialCodes: [],
+    plcBatchLinks: [],
+    plcJobs: [],
+    plcRecords: []
   };
 }

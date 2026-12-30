@@ -15,6 +15,7 @@ export interface HudDictionary {
     recipes: string;
     inventory: string;
     scales: string;
+    plcBridge: string;
     compliance: string;
     reports: string;
     settings: string;
@@ -26,6 +27,7 @@ export interface HudDictionary {
     recipes: string;
     inventory: string;
     scales: string;
+    plcBridge: string;
     compliance: string;
     reports: string;
     settings: string;
@@ -56,6 +58,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Recipes',
       inventory: 'Raw Materials',
       scales: 'Scales',
+      plcBridge: 'PLC Bridge',
       compliance: 'Compliance',
       reports: 'Reports',
       settings: 'Display & UI'
@@ -67,6 +70,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Master Formulations · Recipe Versioning, Approvals & Scaler',
       inventory: 'Raw Materials · Packing Sizes, Tolerances & Allergens',
       scales: 'Scales & Calibration · Hardware Devices, LAN / Modbus & Check-Weights',
+      plcBridge: 'PLC Bridge · Keyence Link, Pairing Key, Material Codes & Job Queue',
       compliance: 'Compliance & Audit · Batch Records, Recall & ERP Exchange',
       reports: 'Production Report · Finished Output, Raw Material Consumption & Wastage',
       settings: 'Touchscreen Display & UI · Screen Resolution, Scaling & Operator Layout'
@@ -95,6 +99,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Rezepturen',
       inventory: 'Lager',
       scales: 'Waagen',
+      plcBridge: 'PLC Bridge',
       compliance: 'Audit & BMR',
       reports: 'Berichte',
       settings: 'Display & UI'
@@ -106,6 +111,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Stammrezepturen · Versionierung, Freigabe & Skalierung',
       inventory: 'Chargenbestand · FEFO-Steuerung & Massenbilanz',
       scales: 'Waagen & Kalibrierung · LAN / Modbus & Prüfgewichte',
+      plcBridge: 'PLC Bridge · Keyence-Kopplung, Schlüssel, Codes & Aufträge',
       compliance: 'Compliance & Audit · Chargenprotokoll, Rückruf & ERP',
       reports: 'Produktionsbericht · Ausbringung, Rohstoffverbrauch & Ausschuss',
       settings: 'Touchscreen-Anzeige & UI · Auflösung, Skalierung & Bedienlayout'
@@ -134,6 +140,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Formules',
       inventory: 'Stocks',
       scales: 'Balances',
+      plcBridge: 'PLC Bridge',
       compliance: 'Conformité',
       reports: 'Rapports',
       settings: 'Écran & UI'
@@ -145,6 +152,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Formules Maîtres · Versions, Approbation & Mise à l’Échelle',
       inventory: 'Stock par Lot · Contrôle FEFO & Bilan Matière',
       scales: 'Balances & Calibration · Réseau LAN / Modbus & Certificats',
+      plcBridge: 'PLC Bridge · Liaison Keyence, Clé, Codes & File',
       compliance: 'Conformité & Audit · Dossier de Lot, Rappel & ERP',
       reports: 'Rapport de Production · Sorties Produits Finis, Matières & Pertes',
       settings: 'Écran Tactile & UI · Résolution, Mise à l’Échelle & Ergonomie'
@@ -173,6 +181,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Fórmulas',
       inventory: 'Inventario',
       scales: 'Básculas',
+      plcBridge: 'PLC Bridge',
       compliance: 'Cumplimiento',
       reports: 'Reportes',
       settings: 'Pantalla y UI'
@@ -184,6 +193,7 @@ export const HUD_TEXT: Record<TerminalLang, HudDictionary> = {
       recipes: 'Fórmulas Maestras · Versiones, Aprobación y Escalado',
       inventory: 'Inventario por Lote · Control FEFO y Balance de Masa',
       scales: 'Básculas y Calibración · LAN / Modbus y Certificados',
+      plcBridge: 'PLC Bridge · Enlace Keyence, Clave, Códigos y Cola',
       compliance: 'Cumplimiento y Auditoría · BMR, Trazabilidad y ERP',
       reports: 'Reporte de Producción · Salida Terminada, Materias Primas y Mermas',
       settings: 'Pantalla Táctil y UI · Resolución, Escala y Diseño Operativo'
